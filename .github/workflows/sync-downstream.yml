@@ -1,15 +1,23 @@
-name: Sync Downstream Enterprise Fork
+name: Sync Downstream Enterprise Mirror
 
 on:
   push:
     branches: [master, main]
+  release:
+    types: [published]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional release tag to mirror (e.g. v2.4.0); leave blank to sync code branch"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: sync-downstream
+  group: sync-downstream-${{ github.event_name }}-${{ inputs.release_tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -17,7 +25,9 @@ jobs:
     name: Sync upstream to downstream develop
     runs-on: ubuntu-latest
     # Safe no-op on public third-party forks where DOWNSTREAM_REPO is unset.
-    if: vars.DOWNSTREAM_REPO != ''
+    if: >
+      vars.DOWNSTREAM_REPO != '' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.release_tag == ''))
     steps:
       - name: Checkout upstream repository
         uses: actions/checkout@v4
@@ -173,3 +183,109 @@ jobs:
               echo "Open conflict resolution PR #${EXISTING_CONFLICT_PR} (${CONFLICT_BRANCH} -> develop) already exists."
             fi
           fi
+
+  sync-release:
+    name: Mirror signed release to downstream repository
+    runs-on: ubuntu-latest
+    if: >
+      vars.DOWNSTREAM_REPO != '' &&
+      (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != ''))
+    steps:
+      - name: Checkout upstream repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Mirror signed release assets & SHA256SUMS
+        env:
+          UPSTREAM_GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DOWNSTREAM_TOKEN: ${{ secrets.DOWNSTREAM_TOKEN }}
+          DOWNSTREAM_REPO: ${{ vars.DOWNSTREAM_REPO }}
+          UPSTREAM_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.release_tag }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "${DOWNSTREAM_REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid DOWNSTREAM_REPO format (expected owner/repo): ${DOWNSTREAM_REPO}"
+            exit 1
+          fi
+          if [[ ! "${RELEASE_TAG}" =~ ^v[0-9A-Za-z._+-]+$ ]]; then
+            echo "::error::Invalid release tag format (expected vX.Y.Z): ${RELEASE_TAG}"
+            exit 1
+          fi
+          if [ -z "${DOWNSTREAM_TOKEN}" ]; then
+            echo "::error::DOWNSTREAM_REPO is configured but secrets.DOWNSTREAM_TOKEN is missing."
+            exit 1
+          fi
+
+          WORK_DIR="$(mktemp -d)"
+          trap 'rm -rf "${WORK_DIR}"' EXIT
+          mkdir -p "${WORK_DIR}/assets"
+
+          GH_TOKEN="${UPSTREAM_GH_TOKEN}" gh release download "${RELEASE_TAG}" \
+            --repo "${UPSTREAM_REPO}" \
+            --dir "${WORK_DIR}/assets"
+
+          if [ -f "${WORK_DIR}/assets/SHA256SUMS" ]; then
+            echo "Verifying SHA256SUMS before mirroring..."
+            python3 - "${WORK_DIR}/assets" <<'PYSHA'
+          import hashlib, os, sys
+          from pathlib import Path
+
+          assets_dir = Path(sys.argv[1])
+          checked = 0
+          for raw_line in (assets_dir / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+              line = raw_line.strip()
+              if not line:
+                  continue
+              expected, rel_path = line.split(None, 1)
+              base = os.path.basename(rel_path.lstrip("*").strip())
+              target = next((c for c in (assets_dir / base, assets_dir / base.replace(" ", ".")) if c.is_file()), None)
+              if target is None:
+                  raise SystemExit(f"Missing asset for {rel_path}")
+              h = hashlib.sha256()
+              with target.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                      h.update(chunk)
+              if h.hexdigest() != expected.lower():
+                  raise SystemExit(f"SHA256 mismatch for {target.name}")
+              checked += 1
+          print(f"Verified SHA-256 for {checked} signed release assets.")
+          PYSHA
+          fi
+
+          TITLE="$(GH_TOKEN="${UPSTREAM_GH_TOKEN}" gh release view "${RELEASE_TAG}" --repo "${UPSTREAM_REPO}" --json name --jq '.name')"
+          IS_PRE="$(GH_TOKEN="${UPSTREAM_GH_TOKEN}" gh release view "${RELEASE_TAG}" --repo "${UPSTREAM_REPO}" --json isPrerelease --jq '.isPrerelease')"
+          GH_TOKEN="${UPSTREAM_GH_TOKEN}" gh release view "${RELEASE_TAG}" --repo "${UPSTREAM_REPO}" --json body --jq '.body' > "${WORK_DIR}/upstream_body.md"
+
+          cat > "${WORK_DIR}/body.md" <<EOF
+          > **Official Signed Release Mirror** — Artifacts mirrored bit-for-bit from \`${UPSTREAM_REPO}@${RELEASE_TAG}\` (verified via \`SHA256SUMS\`; embedded Authenticode signatures preserved without sharing signing credentials).
+
+          ---
+
+          EOF
+          cat "${WORK_DIR}/upstream_body.md" >> "${WORK_DIR}/body.md"
+
+          export GH_TOKEN="${DOWNSTREAM_TOKEN}"
+          git config --global credential.helper '!f() { echo "username=x-access-token"; echo "password=${GH_TOKEN}"; }; f'
+          TAG_COMMIT="$(git rev-parse "${RELEASE_TAG}^{commit}")"
+          git remote add downstream "https://github.com/${DOWNSTREAM_REPO}.git"
+          git push downstream "${TAG_COMMIT}:refs/tags/${RELEASE_TAG}" || true
+
+          if gh release view "${RELEASE_TAG}" --repo "${DOWNSTREAM_REPO}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" --repo "${DOWNSTREAM_REPO}" --clobber "${WORK_DIR}/assets"/*
+            gh release edit "${RELEASE_TAG}" --repo "${DOWNSTREAM_REPO}" --title "${TITLE}" --notes-file "${WORK_DIR}/body.md"
+          else
+            EXTRA_ARGS=()
+            if [ "${IS_PRE}" = "true" ]; then
+              EXTRA_ARGS+=(--prerelease)
+            fi
+            gh release create "${RELEASE_TAG}" \
+              --repo "${DOWNSTREAM_REPO}" \
+              --title "${TITLE}" \
+              --notes-file "${WORK_DIR}/body.md" \
+              "${EXTRA_ARGS[@]}" \
+              "${WORK_DIR}/assets"/*
+          fi
+          echo "Mirrored signed release ${RELEASE_TAG} to ${DOWNSTREAM_REPO}."

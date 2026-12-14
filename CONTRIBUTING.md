@@ -140,3 +140,11 @@ flowchart LR
 > **Why:** Squashing or rebasing rewrites every commit into brand-new commit SHAs on `master` without recording a merge parent from `develop`. Git's commit graph then loses the shared merge-base ancestry between upstream/`develop` and `master`, causing subsequent upstream syncs and future `develop -> master` PRs to replay already-merged changes and trigger recurring phantom merge conflicts.
 >
 > **Recommended repository setting on the enterprise fork:** Under **Settings -> General -> Pull Requests**, keep **Allow merge commits** enabled and disable **Allow squash merging** and **Allow rebase merging** (or enforce merge commits via branch rulesets on `master`).
+
+### Private Enterprise Mirrors & Signed Release Mirroring
+
+GitHub does not allow changing the visibility of a fork of a public repository to `private`. Organizations requiring a **private** downstream repository should create a standalone private repository initialized from upstream (`master` + `develop`) and set `vars.DOWNSTREAM_REPO` to that private repo. Both `.github/workflows/sync-downstream.yml` and `.github/workflows/release.yml` work identically on standalone private mirrors:
+
+- **Code sync:** Every push to upstream `master` merges cleanly into downstream `develop` and opens/updates the promotion PR `develop -> master` (still requiring **Create a merge commit**).
+- **Signed release mirroring (no signing secrets shared):** Windows `.exe` and `.intunewin` binaries are Authenticode-signed exclusively on the upstream repository via SSL.com eSigner. Because Authenticode signatures are embedded directly in the binaries, `release.yml` (`mirror-downstream-release`) and `sync-downstream.yml` (`sync-release`, also runnable on demand via `workflow_dispatch` with `release_tag`) automatically verify `SHA256SUMS` and mirror the exact signed binaries to the private downstream repository without ever sharing code-signing credentials.
+- **Preventing duplicate unsigned builds:** `release.yml` automatically skips self-building on downstream mirrors unless `vars.ENABLE_RELEASE_WORKFLOW=true` is explicitly set.
