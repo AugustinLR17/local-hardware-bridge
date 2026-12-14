@@ -27,9 +27,6 @@ import java.util.regex.Pattern;
 
 @Log4j2
 public class ConfigService {
-    @Getter
-    private static final ConfigService instance = new ConfigService();
-
     public static final String MASKED_SECRET = "***";
 
     private static final String CONFIG_FILENAME = "config.json";
@@ -83,6 +80,11 @@ public class ConfigService {
             Pattern.compile("\"secret\"\\s*:\\s*\"(?:[^\"\\\\]|\\\\.)+\"");
     private static final Pattern PASSWORD_SECRET_PATTERN =
             Pattern.compile("\"password\"\\s*:\\s*\"(?:[^\"\\\\]|\\\\.)+\"");
+
+    // Singleton MUST be initialized AFTER all static final constants & Patterns above
+    // so first-boot constructor save()/redactSecrets() never observes null static fields.
+    @Getter
+    private static final ConfigService instance = new ConfigService();
 
     private final ObjectMapper objectMapper = new ObjectMapper()
             .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);

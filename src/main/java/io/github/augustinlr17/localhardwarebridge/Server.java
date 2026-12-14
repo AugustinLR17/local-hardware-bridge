@@ -1343,6 +1343,8 @@ public class Server implements WebSocketServerInterface {
 
             Thread restartThread = new Thread(() -> {
                 try {
+                    // Allow Jetty worker thread to finish flushing HTTP 200 response before stopping connectors.
+                    ThreadUtil.silentSleep(150);
                     stop();
                     ThreadUtil.silentSleep(500);
                     start();

@@ -247,4 +247,29 @@ public class ConfigServiceEnvAndSecretTest {
             }
         }
     }
+
+    @Test
+    public void testStaticConstantsDeclaredBeforeSingletonInstance() {
+        // Regression test for <clinit> NPE: all static final constants & regex patterns
+        // used by constructor save()/redactSecrets() MUST be declared before `instance`.
+        java.lang.reflect.Field[] fields = ConfigService.class.getDeclaredFields();
+        int instanceIdx = -1;
+        int ownerPermsIdx = -1;
+        int tokenPatIdx = -1;
+        int webhookPatIdx = -1;
+        int passwordPatIdx = -1;
+        for (int i = 0; i < fields.length; i++) {
+            String name = fields[i].getName();
+            if ("instance".equals(name)) instanceIdx = i;
+            else if ("OWNER_READ_WRITE".equals(name)) ownerPermsIdx = i;
+            else if ("TOKEN_SECRET_PATTERN".equals(name)) tokenPatIdx = i;
+            else if ("WEBHOOK_SECRET_PATTERN".equals(name)) webhookPatIdx = i;
+            else if ("PASSWORD_SECRET_PATTERN".equals(name)) passwordPatIdx = i;
+        }
+        assertTrue("instance field missing", instanceIdx >= 0);
+        assertTrue("OWNER_READ_WRITE must precede instance", ownerPermsIdx >= 0 && ownerPermsIdx < instanceIdx);
+        assertTrue("TOKEN_SECRET_PATTERN must precede instance", tokenPatIdx >= 0 && tokenPatIdx < instanceIdx);
+        assertTrue("WEBHOOK_SECRET_PATTERN must precede instance", webhookPatIdx >= 0 && webhookPatIdx < instanceIdx);
+        assertTrue("PASSWORD_SECRET_PATTERN must precede instance", passwordPatIdx >= 0 && passwordPatIdx < instanceIdx);
+    }
 }
