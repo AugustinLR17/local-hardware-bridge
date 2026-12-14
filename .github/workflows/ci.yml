@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [master]
+    branches: [master, main, develop]
   pull_request:
-    branches: [master]
+    branches: [master, main, develop]
 
 permissions:
   contents: read
@@ -57,6 +57,10 @@ jobs:
       - name: Vet TUI
         working-directory: tui
         run: go vet ./...
+
+      - name: Test TUI
+        working-directory: tui
+        run: go test -v ./...
 
       - name: Build TUI
         working-directory: tui

@@ -2,10 +2,10 @@ name: E2E Tests
 
 on:
   push:
-    branches: [master]
+    branches: [master, main, develop]
     tags: ['v*']
   pull_request:
-    branches: [master]
+    branches: [master, main, develop]
 
 jobs:
   e2e:
