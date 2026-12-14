@@ -211,12 +211,15 @@ public class ServerSecurityAuditFixTest {
     @Test
     public void restAuthAcceptsTokenQueryParam() throws IOException {
         String src = readServerSource();
-        // The HTTP before handler must check queryParam("token") as a fallback
+        // The HTTP before handler delegates credential matching to matchesHttpCredential,
+        // which accepts ?token= query parameter as a fallback.
         int authIdx = src.indexOf("// Add HTTP Auth & endpoint security");
         String authBlock = src.substring(authIdx,
                 Math.min(authIdx + 6000, src.length()));
-        assertTrue("REST auth handler must accept ?token= query parameter",
-                authBlock.contains("queryParam(\"token\")"));
+        assertTrue("REST auth handler must check credentials via matchesHttpCredential or queryParam(\"token\")",
+                authBlock.contains("queryParam(\"token\")") || authBlock.contains("matchesHttpCredential("));
+        assertTrue("Server credential matcher must accept ?token= query parameter",
+                src.contains("queryParam(\"token\")"));
     }
 
     @Test
@@ -226,28 +229,31 @@ public class ServerSecurityAuditFixTest {
         String authBlock = src.substring(authIdx,
                 Math.min(authIdx + 6000, src.length()));
 
-        int tokenQueryParamIdx = authBlock.indexOf("queryParam(\"token\")");
+        int credCheckIdx = authBlock.contains("queryParam(\"token\")")
+                ? authBlock.indexOf("queryParam(\"token\")")
+                : authBlock.indexOf("matchesHttpCredential(");
         int tokenMismatchIdx = authBlock.indexOf("Token mismatch");
 
-        assertTrue("queryParam token check must be present", tokenQueryParamIdx >= 0);
+        assertTrue("credential check must be present", credCheckIdx >= 0);
         assertTrue("Token mismatch 401 must be present", tokenMismatchIdx >= 0);
-        assertTrue("queryParam token check must come before the 401 return",
-                tokenQueryParamIdx < tokenMismatchIdx);
+        assertTrue("credential check must come before the 401 return",
+                credCheckIdx < tokenMismatchIdx);
     }
 
     @Test
     public void restAuthTokenQueryParamUsesConstantTimeComparison() throws IOException {
         String src = readServerSource();
-        int authIdx = src.indexOf("// Add HTTP Auth & endpoint security");
-        String authBlock = src.substring(authIdx,
-                Math.min(authIdx + 6000, src.length()));
+        int helperIdx = src.indexOf("private static boolean matchesHttpCredential");
+        int searchStart = helperIdx >= 0 ? helperIdx : src.indexOf("// Add HTTP Auth & endpoint security");
+        String block = src.substring(searchStart,
+                Math.min(searchStart + 6000, src.length()));
 
         // The query param token must be compared with constantTimeEquals, not ==
-        int tokenQueryParamIdx = authBlock.indexOf("queryParam(\"token\")");
+        int tokenQueryParamIdx = block.indexOf("queryParam(\"token\")");
         assertTrue("queryParam token must be present", tokenQueryParamIdx >= 0);
 
-        String afterTokenQueryParam = authBlock.substring(tokenQueryParamIdx,
-                Math.min(tokenQueryParamIdx + 300, authBlock.length()));
+        String afterTokenQueryParam = block.substring(tokenQueryParamIdx,
+                Math.min(tokenQueryParamIdx + 300, block.length()));
         assertTrue("queryParam token must use constantTimeEquals",
                 afterTokenQueryParam.contains("constantTimeEquals"));
     }
@@ -278,10 +284,9 @@ public class ServerSecurityAuditFixTest {
     @Test
     public void maskedTokenConstantExists() throws IOException {
         String src = readServerSource();
-        // There should be a constant for the masked token value
-        assertTrue("Server must define a masked token constant (e.g. \"***\")",
-                src.contains("\"***\"") ||
-                src.contains("MASKED") ||
-                src.contains("REDACTED"));
+        // Server delegates secret masking to ConfigService.redactSecrets (which uses ConfigService.MASKED_SECRET = "***")
+        assertTrue("Server must delegate secret masking to ConfigService.redactSecrets",
+                src.contains("ConfigService.redactSecrets"));
+        assertEquals("***", io.github.augustinlr17.localhardwarebridge.services.ConfigService.MASKED_SECRET);
     }
 }

@@ -1,0 +1,175 @@
+name: Sync Downstream Enterprise Fork
+
+on:
+  push:
+    branches: [master, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-downstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync upstream to downstream develop
+    runs-on: ubuntu-latest
+    # Safe no-op on public third-party forks where DOWNSTREAM_REPO is unset.
+    if: vars.DOWNSTREAM_REPO != ''
+    steps:
+      - name: Checkout upstream repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate downstream credentials
+        env:
+          DOWNSTREAM_REPO: ${{ vars.DOWNSTREAM_REPO }}
+          DOWNSTREAM_TOKEN: ${{ secrets.DOWNSTREAM_TOKEN }}
+        run: |
+          if [[ ! "${DOWNSTREAM_REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid DOWNSTREAM_REPO format (expected owner/repo): ${DOWNSTREAM_REPO}"
+            exit 1
+          fi
+          if [ -z "${DOWNSTREAM_TOKEN}" ]; then
+            echo "::error::DOWNSTREAM_REPO is configured but secrets.DOWNSTREAM_TOKEN is missing."
+            exit 1
+          fi
+
+      - name: Merge upstream into downstream develop and open promotion PR
+        env:
+          GH_TOKEN: ${{ secrets.DOWNSTREAM_TOKEN }}
+          DOWNSTREAM_REPO: ${{ vars.DOWNSTREAM_REPO }}
+          UPSTREAM_REPO: ${{ github.repository }}
+          UPSTREAM_BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          UPSTREAM_DIR="${PWD}"
+          UPSTREAM_SHA="$(git rev-parse --short HEAD)"
+
+          DOWNSTREAM_DEFAULT="$(gh api "repos/${DOWNSTREAM_REPO}" --jq .default_branch)"
+          if [ -z "${DOWNSTREAM_DEFAULT}" ]; then
+            echo "::error::Failed to detect default branch for ${DOWNSTREAM_REPO}"
+            exit 1
+          fi
+          echo "Upstream: ${UPSTREAM_REPO}@${UPSTREAM_BRANCH} (${UPSTREAM_SHA})"
+          echo "Downstream: ${DOWNSTREAM_REPO} (default branch: ${DOWNSTREAM_DEFAULT})"
+
+          # Configure ephemeral git credential helper so GH_TOKEN never appears in URLs or .git/config.
+          git config --global credential.helper '!f() { echo "username=x-access-token"; echo "password=${GH_TOKEN}"; }; f'
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          WORK_DIR="$(mktemp -d)"
+          trap 'rm -rf "${WORK_DIR}"' EXIT
+
+          git clone "https://github.com/${DOWNSTREAM_REPO}.git" "${WORK_DIR}/downstream"
+          cd "${WORK_DIR}/downstream"
+
+          git remote add upstream "${UPSTREAM_DIR}"
+          git fetch upstream "${UPSTREAM_BRANCH}"
+
+          # Check out existing downstream develop branch, or bootstrap it from downstream default branch.
+          if git ls-remote --exit-code --heads origin develop >/dev/null 2>&1; then
+            git fetch origin develop
+            git checkout -B develop origin/develop
+          else
+            git fetch origin "${DOWNSTREAM_DEFAULT}"
+            git checkout -b develop "origin/${DOWNSTREAM_DEFAULT}"
+          fi
+
+          # Attempt clean non-force merge into develop.
+          if git merge --no-edit "upstream/${UPSTREAM_BRANCH}"; then
+            git push origin develop
+
+            git fetch origin "${DOWNSTREAM_DEFAULT}"
+            AHEAD="$(git rev-list --count "origin/${DOWNSTREAM_DEFAULT}..develop")"
+
+            if [ "${AHEAD}" -gt 0 ]; then
+              EXISTING_PR="$(gh pr list \
+                --repo "${DOWNSTREAM_REPO}" \
+                --base "${DOWNSTREAM_DEFAULT}" \
+                --head develop \
+                --state open \
+                --json number \
+                --jq '.[0].number // empty')"
+
+              if [ -z "${EXISTING_PR}" ]; then
+                COMMITS="$(git log --oneline -n 20 "origin/${DOWNSTREAM_DEFAULT}..develop")"
+                PR_BODY="$(cat <<EOF
+          ## Automated Upstream Sync
+
+          Merged \`${UPSTREAM_REPO}@${UPSTREAM_BRANCH}\` (\`${UPSTREAM_SHA}\`) cleanly into \`develop\`.
+
+          ### Included commits (\`${AHEAD}\` ahead of \`${DOWNSTREAM_DEFAULT}\`)
+          \`\`\`
+          ${COMMITS}
+          \`\`\`
+
+          ### Enterprise Validation Checklist
+          - [ ] CI checks green (\`Build & Test\`, \`Compile\`, \`Intune scripts\`, \`E2E\`)
+          - [ ] Verified in mock/dry-run mode (\`LHB_MOCK=true\`) or pilot workstation
+          - [ ] Enterprise overrides under \`deploy/enterprise/\` remain isolated and intact
+
+          > [!CAUTION]
+          > **MERGE STRATEGY REQUIREMENT — NEVER SQUASH OR REBASE**
+          >
+          > Always promote \`develop\` into \`${DOWNSTREAM_DEFAULT}\` using **Create a merge commit**.
+          > Using **Squash & Merge** or **Rebase & Merge** rewrites commit SHAs and breaks Git's shared merge-base ancestry between \`develop\` and \`${DOWNSTREAM_DEFAULT}\`, causing recurring merge conflicts on future upstream syncs.
+          EOF
+          )"
+                gh pr create \
+                  --repo "${DOWNSTREAM_REPO}" \
+                  --base "${DOWNSTREAM_DEFAULT}" \
+                  --head develop \
+                  --title "chore(sync): promote upstream (${UPSTREAM_REPO}@${UPSTREAM_SHA}) to ${DOWNSTREAM_DEFAULT}" \
+                  --body "${PR_BODY}"
+              else
+                echo "Open promotion PR #${EXISTING_PR} (develop -> ${DOWNSTREAM_DEFAULT}) updated via push to develop."
+              fi
+            else
+              echo "develop has no new commits ahead of ${DOWNSTREAM_DEFAULT}; skipping PR creation."
+            fi
+          else
+            echo "Merge conflict detected while merging upstream/${UPSTREAM_BRANCH} into develop."
+            git merge --abort || true
+
+            CONFLICT_BRANCH="sync/upstream-${UPSTREAM_SHA}"
+            git push origin "upstream/${UPSTREAM_BRANCH}:refs/heads/${CONFLICT_BRANCH}"
+
+            EXISTING_CONFLICT_PR="$(gh pr list \
+              --repo "${DOWNSTREAM_REPO}" \
+              --base develop \
+              --head "${CONFLICT_BRANCH}" \
+              --state open \
+              --json number \
+              --jq '.[0].number // empty')"
+
+            if [ -z "${EXISTING_CONFLICT_PR}" ]; then
+              CONFLICT_BODY="$(cat <<EOF
+          ## Manual Conflict Resolution Required
+
+          Automatic merge of \`${UPSTREAM_REPO}@${UPSTREAM_BRANCH}\` (\`${UPSTREAM_SHA}\`) into \`develop\` encountered merge conflicts.
+          No force-push was performed; the upstream head has been pushed to \`${CONFLICT_BRANCH}\`.
+
+          ### Resolution steps
+          1. \`git fetch origin develop ${CONFLICT_BRANCH}\`
+          2. \`git checkout develop && git merge origin/${CONFLICT_BRANCH}\`
+          3. Resolve conflicts (keep company-specific overrides isolated under \`deploy/enterprise/\`)
+          4. \`git commit && git push origin develop\`
+          5. Promote \`develop\` into \`${DOWNSTREAM_DEFAULT}\` using **Create a merge commit** (NEVER Squash & Merge).
+          EOF
+          )"
+              gh pr create \
+                --repo "${DOWNSTREAM_REPO}" \
+                --base develop \
+                --head "${CONFLICT_BRANCH}" \
+                --title "chore(sync): resolve conflicts from ${UPSTREAM_REPO}@${UPSTREAM_SHA}" \
+                --body "${CONFLICT_BODY}"
+            else
+              echo "Open conflict resolution PR #${EXISTING_CONFLICT_PR} (${CONFLICT_BRANCH} -> develop) already exists."
+            fi
+          fi

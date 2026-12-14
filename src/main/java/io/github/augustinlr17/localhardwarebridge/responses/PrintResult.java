@@ -1,5 +1,6 @@
 package io.github.augustinlr17.localhardwarebridge.responses;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
@@ -29,6 +30,13 @@ public class PrintResult {
      * was queued; {@code false} means an immediate terminal result.
      */
     private Boolean queued;
+
+    /**
+     * Indicates that the job was executed in mock / dry-run simulation mode
+     * without touching a physical OS print spooler. Omitted from JSON when null.
+     */
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private Boolean dryRun;
 
     /**
      * Existing 4-argument constructor preserved for source compatibility

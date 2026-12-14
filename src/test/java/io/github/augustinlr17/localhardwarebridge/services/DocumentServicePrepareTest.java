@@ -116,4 +116,43 @@ public class DocumentServicePrepareTest {
         // The base dir should still exist (only the file is deleted)
         assertTrue(baseDir.exists());
     }
+
+    @Test
+    public void prepareDocumentRejectsOversizedFileContentWithoutWritingFile() throws Exception {
+        int previousLimit = ConfigService.getInstance().getConfig().getPrintJobs().getMaxPayloadBytes();
+        ConfigService.getInstance().getConfig().getPrintJobs().setMaxPayloadBytes(32);
+        try {
+            byte[] oversized = new byte[64];
+            java.util.Arrays.fill(oversized, (byte) 'X');
+            String b64 = java.util.Base64.getEncoder().encodeToString(oversized);
+            PrintDocument printDoc = doc("{\"file_content\":\"" + b64 + "\",\"url\":\"big.pdf\"}");
+
+            try {
+                documentService.prepareDocument(printDoc);
+                fail("expected IOException for oversized file_content");
+            } catch (IOException e) {
+                assertTrue("error must mention maxPayloadBytes: " + e.getMessage(),
+                        e.getMessage().contains("Payload exceeds maxPayloadBytes limit"));
+            }
+
+            File[] files = baseDir.listFiles();
+            assertTrue("no file should be written on oversized rejection",
+                    files == null || files.length == 0);
+        } finally {
+            ConfigService.getInstance().getConfig().getPrintJobs().setMaxPayloadBytes(previousLimit);
+        }
+    }
+
+    @Test
+    public void sniffExtensionOnlyDecodesLeadingPrefix() {
+        // Build a large valid PDF payload with leading whitespace and verify prefix sniffing detects .pdf
+        byte[] largePdf = new byte[256 * 1024];
+        largePdf[0] = '%';
+        largePdf[1] = 'P';
+        largePdf[2] = 'D';
+        largePdf[3] = 'F';
+        largePdf[4] = '-';
+        String b64 = "  \n" + java.util.Base64.getEncoder().encodeToString(largePdf);
+        assertEquals(".pdf", DocumentService.sniffExtension(b64));
+    }
 }

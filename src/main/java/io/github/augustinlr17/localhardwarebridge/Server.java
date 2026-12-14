@@ -9,7 +9,6 @@ import io.javalin.Javalin;
 import io.javalin.community.ssl.SslPlugin;
 import io.javalin.http.ContentType;
 import io.javalin.http.HandlerType;
-import io.javalin.plugin.bundled.CorsPluginConfig;
 import io.javalin.util.JavalinBindException;
 import io.javalin.websocket.WsContext;
 import lombok.extern.log4j.Log4j2;
@@ -69,8 +68,13 @@ public class Server implements WebSocketServerInterface {
     private static final String SERIAL_SERVICE = "Serial";
     private static final String UPDATE_SERVICE = "Update";
     private static final String WARNING_LEVEL = "WARNING";
-    private static final String MASKED_TOKEN = "***";
     private static final String ENABLED_FIELD = "enabled";
+
+    private static final long DEFAULT_MAX_PAYLOAD_BYTES = 10L * 1024 * 1024;
+    private static final long MIN_TRANSPORT_PAYLOAD_BYTES = 16L * 1024 * 1024;
+
+    private record NormalizedOriginsCache(List<String> rawSnapshot, Set<String> normalized) {}
+    private static volatile NormalizedOriginsCache cachedAllowedOrigins;
 
     private final ConcurrentHashMap<String, ConcurrentLinkedQueue<WsContext>> socketChannelSubscriptions = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, ConcurrentLinkedQueue<WebSocketServiceInterface>> serviceChannelSubscriptions = new ConcurrentHashMap<>();
@@ -92,6 +96,8 @@ public class Server implements WebSocketServerInterface {
         // Defensive anchor in case Server is used as a direct entry point; the Launcher
         // already anchors before any app class loads. Idempotent, no-op outside a JAR.
         AppHome.anchor();
+        Launcher.parseCliArgs(args);
+        configService.applyEnvironmentOverrides();
         try {
             // Check if another instance is already running on the configured port.
             // In headless/server mode we log a warning and exit — the GUI mode shows
@@ -126,8 +132,10 @@ public class Server implements WebSocketServerInterface {
         Config.Server serverConfig = config.getServer();
 
         // Create Javalin Server
+        long transportMaxRequestSize = resolveTransportMaxPayloadBytes(config);
         javalinServer = Javalin.create(cfg -> {
             cfg.showJavalinBanner = false;
+            cfg.http.maxRequestSize = transportMaxRequestSize;
             cfg.staticFiles.add(staticFiles -> {
                 staticFiles.directory = "web";
                 // Cache static assets for 1 hour. The Web UI (index.html) is small
@@ -138,18 +146,6 @@ public class Server implements WebSocketServerInterface {
                         "Cache-Control", "public, max-age=3600",
                         "ETag", "\"" + Constants.VERSION + "\""
                 );
-            });
-
-            Config.Server.Cors corsConfig = serverConfig.getCors();
-            cfg.bundledPlugins.enableCors(cors -> {
-                if (corsConfig.isAllowAllOrigins() || corsConfig.getAllowedOrigins() == null || corsConfig.getAllowedOrigins().isEmpty()) {
-                    // Default behaviour (and safe fallback for an empty allow-list): open to any host.
-                    cors.addRule(CorsPluginConfig.CorsRule::anyHost);
-                } else {
-                    for (String origin : corsConfig.getAllowedOrigins()) {
-                        cors.addRule(it -> it.allowHost(origin));
-                    }
-                }
             });
 
             if (serverConfig.getTls().isEnabled()) {
@@ -175,31 +171,59 @@ public class Server implements WebSocketServerInterface {
             }
         });
 
-        // Add WebSocket Auth — reject the HTTP upgrade request before the WS
+        // Add WebSocket Origin & Auth check — reject the HTTP upgrade request before the WS
         // connection is established. Using wsBeforeUpgrade (HTTP context) instead
         // of wsBefore (WS context) because closeSession() in wsBefore leaves the
         // connection briefly open, allowing messages to slip through.
         javalinServer.wsBeforeUpgrade(ctx -> {
-            Config.Authentication currentAuth = configService.getConfig().getServer().getAuthentication();
+            Config currentConfig = configService.getConfig();
+            Config.Server.Cors corsConfig = currentConfig.getServer().getCors();
+            String origin = ctx.header("Origin");
+            if (!corsConfig.isAllowAllOrigins() && origin != null && !origin.isBlank()
+                    && !isOriginAllowed(origin, corsConfig) && !isSameOrigin(origin, ctx)) {
+                ctx.status(403).contentType(ContentType.APPLICATION_JSON);
+                flushWsUpgradeError(ctx, "{\"error\":\"Origin not allowed\"}");
+                return;
+            }
+
+            Config.EndpointRule rule = resolveEndpointRule(currentConfig.getSecurity(), ctx.path());
+            if (rule != null && !rule.isEnabled()) {
+                ctx.status(403).contentType(ContentType.APPLICATION_JSON);
+                flushWsUpgradeError(ctx, "{\"error\":\"Endpoint disabled\"}");
+                return;
+            }
+
+            Config.Authentication currentAuth = currentConfig.getServer().getAuthentication();
             if (currentAuth.isEnabled()) {
                 String expectedToken = currentAuth.getToken();
-                if (expectedToken != null && !expectedToken.isBlank()) {
-                    String providedToken = ctx.queryParam("token");
-                    // Also accept Bearer token from the Authorization header
-                    String bearer = extractBearerToken(ctx.header("Authorization"));
-                    if (constantTimeEquals(providedToken, expectedToken) || constantTimeEquals(bearer, expectedToken)) {
-                        return;
-                    }
+                if (expectedToken != null && !expectedToken.isBlank()
+                        && matchesHttpCredential(ctx, expectedToken)) {
+                    return;
                 }
-                ctx.status(401).result("WebSocket authentication required");
+                if (rule != null && rule.getPassword() != null && !rule.getPassword().isEmpty()
+                        && matchesHttpCredential(ctx, rule.getPassword())) {
+                    return;
+                }
+                ctx.status(401).contentType(ContentType.TEXT_PLAIN);
+                flushWsUpgradeError(ctx, "WebSocket authentication required");
+                return;
+            }
+
+            if (rule != null && rule.getPassword() != null && !rule.getPassword().isEmpty()) {
+                if (matchesHttpCredential(ctx, rule.getPassword())) {
+                    return;
+                }
+                ctx.status(401).contentType(ContentType.TEXT_PLAIN);
+                flushWsUpgradeError(ctx, "WebSocket authentication required");
             }
         });
 
         // Add WebSocket config (message size limits, pings) — runs after auth passes
         javalinServer.wsBefore(ctx -> {
             ctx.onConnect(wsConnectContext -> {
-                wsConnectContext.session.getPolicy().setMaxBinaryMessageSize(-1);
-                wsConnectContext.session.getPolicy().setMaxTextMessageSize(-1);
+                long wsMaxSize = resolveTransportMaxPayloadBytes(configService.getConfig());
+                wsConnectContext.session.getPolicy().setMaxBinaryMessageSize(wsMaxSize);
+                wsConnectContext.session.getPolicy().setMaxTextMessageSize(wsMaxSize);
 
                 wsConnectContext.enableAutomaticPings(5, TimeUnit.SECONDS);
             });
@@ -225,9 +249,10 @@ public class Server implements WebSocketServerInterface {
                 });
 
                 ws.onMessage(ctx -> {
-                    log.info("{} sent message to {}: {}", ctx.host(), printerWebSocketService.getChannel(), ctx.message());
+                    String msg = ctx.message();
+                    log.info("{} sent message to {} ({} chars)", ctx.host(), printerWebSocketService.getChannel(), msg != null ? msg.length() : 0);
 
-                    messageToService("/printer", ctx.message());
+                    messageToService("/printer", msg);
                 });
             });
 
@@ -259,15 +284,17 @@ public class Server implements WebSocketServerInterface {
                         });
 
                         ws.onMessage(ctx -> {
-                            log.info("{} sent message to {}: {}", ctx.host(), serialWebSocketService.getChannel(), ctx.message());
+                            String msg = ctx.message();
+                            log.info("{} sent message to {} ({} chars)", ctx.host(), serialWebSocketService.getChannel(), msg != null ? msg.length() : 0);
 
-                            messageToService(serialWebSocketService.getChannel(), ctx.message());
+                            messageToService(serialWebSocketService.getChannel(), msg);
                         });
 
                         ws.onBinaryMessage(ctx -> {
-                            log.info("{} sent binary message to {}: {}", ctx.host(), serialWebSocketService.getChannel(), ctx.data());
+                            byte[] data = ctx.data();
+                            log.info("{} sent binary message to {} ({} bytes)", ctx.host(), serialWebSocketService.getChannel(), data != null ? data.length : 0);
 
-                            messageToService(serialWebSocketService.getChannel(), ctx.data());
+                            messageToService(serialWebSocketService.getChannel(), data);
                         });
                     });
                 } catch (Exception e) {
@@ -283,27 +310,58 @@ public class Server implements WebSocketServerInterface {
             });
         }
 
-        // Handle CORS preflight (OPTIONS) requests BEFORE the auth handler.
-        // The bundled CORS plugin should handle this, but in some Javalin versions
-        // the before() auth handler runs before the CORS plugin intercepts OPTIONS,
-        // causing preflight requests to be rejected with 401. This ensures browsers
-        // can always send preflight checks regardless of authentication.
+        // Strict CORS + Chromium Private Network Access (PNA) handler BEFORE auth.
+        // Handles both OPTIONS preflights and regular requests consistently using live config.
         javalinServer.before(ctx -> {
+            Config.Server.Cors corsConfig = configService.getConfig().getServer().getCors();
+            String origin = ctx.header("Origin");
+
             if (ctx.method() == HandlerType.OPTIONS) {
-                Config.Server.Cors corsConfig = configService.getConfig().getServer().getCors();
-                String origin = ctx.header("Origin");
-                if (corsConfig.isAllowAllOrigins() || corsConfig.getAllowedOrigins() == null || corsConfig.getAllowedOrigins().isEmpty()) {
-                    ctx.header("Access-Control-Allow-Origin", "*");
-                } else if (origin != null && corsConfig.getAllowedOrigins().contains(origin)) {
-                    ctx.header("Access-Control-Allow-Origin", origin);
+                boolean allowed = corsConfig.isAllowAllOrigins()
+                        || isOriginAllowed(origin, corsConfig)
+                        || isSameOrigin(origin, ctx);
+                if (!allowed) {
+                    ctx.status(403).contentType(ContentType.APPLICATION_JSON).result("{\"error\":\"Origin not allowed\"}");
+                    ctx.skipRemainingHandlers();
+                    return;
+                }
+                if (origin != null && !origin.isBlank()) {
+                    ctx.header("Access-Control-Allow-Origin", origin.trim());
+                    ctx.header("Vary", "Origin");
                 } else {
                     ctx.header("Access-Control-Allow-Origin", "*");
                 }
                 ctx.header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
-                ctx.header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With");
+                ctx.header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With, X-Bridge-Token, X-Confirm");
+                ctx.header("Access-Control-Allow-Private-Network", "true");
                 ctx.header("Access-Control-Max-Age", "3600");
                 ctx.status(200);
+                ctx.skipRemainingHandlers();
                 return;
+            }
+
+            if (corsConfig.isAllowAllOrigins()) {
+                if (origin != null && !origin.isBlank()) {
+                    ctx.header("Access-Control-Allow-Origin", origin.trim());
+                    ctx.header("Vary", "Origin");
+                } else {
+                    ctx.header("Access-Control-Allow-Origin", "*");
+                }
+                if ("true".equalsIgnoreCase(ctx.header("Access-Control-Request-Private-Network"))) {
+                    ctx.header("Access-Control-Allow-Private-Network", "true");
+                }
+            } else if (origin != null && !origin.isBlank()) {
+                if (isOriginAllowed(origin, corsConfig)) {
+                    ctx.header("Access-Control-Allow-Origin", origin.trim());
+                    ctx.header("Vary", "Origin");
+                    if ("true".equalsIgnoreCase(ctx.header("Access-Control-Request-Private-Network"))) {
+                        ctx.header("Access-Control-Allow-Private-Network", "true");
+                    }
+                } else if (!isSameOrigin(origin, ctx)) {
+                    ctx.status(403).contentType(ContentType.APPLICATION_JSON).result("{\"error\":\"Origin not allowed\"}");
+                    ctx.skipRemainingHandlers();
+                    return;
+                }
             }
         });
 
@@ -316,27 +374,18 @@ public class Server implements WebSocketServerInterface {
                 return;
             }
 
-            Config.Security security = configService.getConfig().getSecurity();
+            Config currentConfig = configService.getConfig();
             String path = ctx.path();
 
-            // Find matching endpoint rule: exact match first, then prefix match (e.g. /serial/*)
-            Config.EndpointRule rule = security.getEndpoints().get(path);
-            if (rule == null) {
-                // Try prefix match for dynamic paths like /serial/SCALE → /serial/{type}
-                if (path.startsWith(SERIAL_PREFIX)) {
-                    rule = security.getEndpoints().get("/serial/{type}");
-                } else if (path.startsWith("/printer/mappings/")) {
-                    // /printer/mappings/{type} → /printer/{type}
-                    rule = security.getEndpoints().get("/printer/{type}");
-                }
-            }
-
-            // The health endpoint must always be reachable without authentication so that
-            // Docker/Kubernetes/load-balancer health probes and monitoring work regardless of
+            // Health endpoints must always be reachable without authentication so that
+            // Docker/Kubernetes/load-balancer/ERP health probes and monitoring work regardless of
             // the global token or endpoint security configuration.
-            if ("/system/health".equals(path)) {
+            if ("/system/health".equals(path) || "/health".equals(path)) {
                 return;
             }
+
+            // Find matching endpoint rule: exact match first, then prefix match (e.g. /serial/*)
+            Config.EndpointRule rule = resolveEndpointRule(currentConfig.getSecurity(), path);
 
             // Critical endpoints required for the Web UI must always stay enabled
             if (CONFIG_PATH.equals(path)) {
@@ -348,64 +397,30 @@ public class Server implements WebSocketServerInterface {
             // explicitly disabled. (e.g. /printer disabled on a quality-control zone.)
             if (rule != null && !rule.isEnabled()) {
                 ctx.res().sendError(403, "Endpoint disabled");
+                ctx.skipRemainingHandlers();
                 return;
             }
 
             // Check global token if enabled — read live from configService so that
             // changes via PUT /config.json or PUT /system/server.json take effect
             // immediately without requiring a server restart.
-            Config.Authentication currentAuth = configService.getConfig().getServer().getAuthentication();
+            Config.Authentication currentAuth = currentConfig.getServer().getAuthentication();
             if (currentAuth.isEnabled()) {
                 String expectedToken = currentAuth.getToken();
-                // A null/empty/blank configured token never auto-passes.
-                if (expectedToken != null && !expectedToken.isBlank()) {
-                    try {
-                        // Bearer Token
-                        String bearer = extractBearerToken(ctx.header("Authorization"));
-                        if (bearer != null && constantTimeEquals(bearer, expectedToken)) {
-                            return;
-                        }
-
-                        // Basic Auth
-                        if (ctx.basicAuthCredentials() != null && constantTimeEquals(ctx.basicAuthCredentials().getPassword(), expectedToken)) {
-                            return;
-                        }
-
-                        // Query param ?token= (same as WebSocket auth, for REST clients
-                        // that can't set headers — e.g. browser <img> or simple redirects)
-                        String queryToken = ctx.queryParam("token");
-                        if (queryToken != null && constantTimeEquals(queryToken, expectedToken)) {
-                            return;
-                        }
-                    } catch (Exception e) {
-                        // NOOP
-                    }
+                if (expectedToken != null && !expectedToken.isBlank()
+                        && matchesHttpCredential(ctx, expectedToken)) {
+                    return;
                 }
 
-                // If this endpoint has its own password, check it as an alternative
-                // to the global token. This allows per-endpoint passwords to work even
-                // when global auth is enabled (the global token OR the endpoint password
-                // is accepted for that specific endpoint).
-                if (rule != null && rule.getPassword() != null && !rule.getPassword().isEmpty()) {
-                    try {
-                        String bearer = extractBearerToken(ctx.header("Authorization"));
-                        if (bearer != null && constantTimeEquals(bearer, rule.getPassword())) {
-                            return;
-                        }
-                        if (ctx.basicAuthCredentials() != null && constantTimeEquals(ctx.basicAuthCredentials().getPassword(), rule.getPassword())) {
-                            return;
-                        }
-                        String queryToken = ctx.queryParam("token");
-                        if (queryToken != null && constantTimeEquals(queryToken, rule.getPassword())) {
-                            return;
-                        }
-                    } catch (Exception e) {
-                        // NOOP
-                    }
+                // Per-endpoint password accepted as alternative to global token
+                if (rule != null && rule.getPassword() != null && !rule.getPassword().isEmpty()
+                        && matchesHttpCredential(ctx, rule.getPassword())) {
+                    return;
                 }
 
                 ctx.header("WWW-Authenticate", "Basic realm=\"Token required\"");
                 ctx.res().sendError(401, "Token mismatch");
+                ctx.skipRemainingHandlers();
                 return;
             }
 
@@ -413,24 +428,12 @@ public class Server implements WebSocketServerInterface {
             // disabled OR no global token is configured — a valid global token returns
             // above before reaching this point).
             if (rule != null && rule.getPassword() != null && !rule.getPassword().isEmpty()) {
-                String expectedPassword = rule.getPassword();
-                try {
-                    String bearer = extractBearerToken(ctx.header("Authorization"));
-                    if (bearer != null && constantTimeEquals(bearer, expectedPassword)) {
-                        return;
-                    }
-                    if (ctx.basicAuthCredentials() != null && constantTimeEquals(ctx.basicAuthCredentials().getPassword(), expectedPassword)) {
-                        return;
-                    }
-                    String queryToken = ctx.queryParam("token");
-                    if (queryToken != null && constantTimeEquals(queryToken, expectedPassword)) {
-                        return;
-                    }
-                } catch (Exception e) {
-                    // NOOP
+                if (matchesHttpCredential(ctx, rule.getPassword())) {
+                    return;
                 }
                 ctx.header("WWW-Authenticate", "Basic realm=\"Password required\"");
                 ctx.res().sendError(401, "Password mismatch");
+                ctx.skipRemainingHandlers();
             }
         });
 
@@ -508,17 +511,225 @@ public class Server implements WebSocketServerInterface {
     }
 
     /**
-     * Mask sensitive fields (authentication token and webhook secret) in a config
-     * JSON before returning it via API. The Web UI knows these values (it authenticated
-     * with the token), but exposing them in API responses means any other client that
-     * intercepts the response gets the secrets. We replace each with "***" so the UI
-     * can detect "value is set" without leaking it.
+     * Normalizes an HTTP Origin value ({@code scheme://host[:port]}) with case-insensitive
+     * scheme and host. Returns {@code null} for invalid origins or origins containing path/query/userinfo.
+     */
+    static String normalizeOrigin(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        while (trimmed.endsWith("/")) {
+            trimmed = trimmed.substring(0, trimmed.length() - 1);
+        }
+        try {
+            java.net.URI uri = java.net.URI.create(trimmed);
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (scheme == null || host == null) {
+                return null;
+            }
+            if ((uri.getRawPath() != null && !uri.getRawPath().isEmpty())
+                    || uri.getRawQuery() != null
+                    || uri.getRawFragment() != null
+                    || uri.getRawUserInfo() != null) {
+                return null;
+            }
+            int port = uri.getPort();
+            StringBuilder sb = new StringBuilder();
+            sb.append(scheme.toLowerCase(Locale.ROOT)).append("://").append(host.toLowerCase(Locale.ROOT));
+            if (port != -1) {
+                sb.append(':').append(port);
+            }
+            return sb.toString();
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    static long resolveTransportMaxPayloadBytes(Config config) {
+        long maxPayloadBytes = (config != null && config.getPrintJobs() != null
+                && config.getPrintJobs().getMaxPayloadBytes() > 0)
+                ? config.getPrintJobs().getMaxPayloadBytes()
+                : DEFAULT_MAX_PAYLOAD_BYTES;
+        return Math.max(MIN_TRANSPORT_PAYLOAD_BYTES, maxPayloadBytes * 2L);
+    }
+
+    /**
+     * Writes and flushes an HTTP error body directly to the servlet response during
+     * {@code wsBeforeUpgrade}. Javalin 6's {@code JavalinJettyServlet} does not flush
+     * deferred {@code ctx.result(...)} streams on WebSocket upgrade routes, so writing
+     * directly guarantees clients receive the JSON/text error payload instead of an empty body.
+     */
+    private static void flushWsUpgradeError(io.javalin.http.Context ctx, String body) {
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        ctx.res().setContentLength(bytes.length);
+        try {
+            ctx.res().getOutputStream().write(bytes);
+            ctx.res().getOutputStream().flush();
+        } catch (java.io.IOException e) {
+            log.debug("Failed writing WebSocket upgrade error response: {}", e.getMessage());
+        }
+        ctx.skipRemainingHandlers();
+    }
+
+    private static Config.EndpointRule resolveEndpointRule(Config.Security security, String path) {
+        if (security == null || security.getEndpoints() == null || path == null) {
+            return null;
+        }
+        Config.EndpointRule rule = security.getEndpoints().get(path);
+        if (rule == null) {
+            // Try prefix match for dynamic paths like /serial/SCALE → /serial/{type}
+            if (path.startsWith(SERIAL_PREFIX)) {
+                rule = security.getEndpoints().get("/serial/{type}");
+            } else if (path.startsWith("/printer/mappings/")) {
+                // /printer/mappings/{type} → /printer/{type}
+                rule = security.getEndpoints().get("/printer/{type}");
+            }
+        }
+        return rule;
+    }
+
+    /**
+     * Checks whether the HTTP/WS-upgrade context carries a credential matching {@code expected}
+     * via Bearer header, {@code X-Bridge-Token}, HTTP Basic Auth password, or {@code ?token=} query param.
+     */
+    private static boolean matchesHttpCredential(io.javalin.http.Context ctx, String expected) {
+        if (expected == null || expected.isEmpty()) {
+            return false;
+        }
+        try {
+            String bearer = extractBearerToken(ctx.header("Authorization"));
+            if (bearer != null && constantTimeEquals(bearer, expected)) {
+                return true;
+            }
+            String bridgeToken = ctx.header("X-Bridge-Token");
+            if (bridgeToken != null && constantTimeEquals(bridgeToken, expected)) {
+                return true;
+            }
+            if (ctx.basicAuthCredentials() != null
+                    && constantTimeEquals(ctx.basicAuthCredentials().getPassword(), expected)) {
+                return true;
+            }
+            String queryToken = ctx.queryParam("token");
+            if (queryToken != null && constantTimeEquals(queryToken, expected)) {
+                return true;
+            }
+        } catch (Exception e) {
+            // Malformed Basic Auth header or missing credentials — treat as mismatch
+        }
+        return false;
+    }
+
+    private static Set<String> getNormalizedAllowedOrigins(List<String> allowedOrigins) {
+        NormalizedOriginsCache cache = cachedAllowedOrigins;
+        if (cache != null && cache.rawSnapshot().equals(allowedOrigins)) {
+            return cache.normalized();
+        }
+        List<String> snapshot = new ArrayList<>(allowedOrigins);
+        Set<String> normalized = new HashSet<>(Math.max(4, snapshot.size() * 2));
+        for (String allowed : snapshot) {
+            String normalizedAllowed = normalizeOrigin(allowed);
+            if (normalizedAllowed != null) {
+                normalized.add(normalizedAllowed);
+            }
+        }
+        Set<String> immutable = Collections.unmodifiableSet(normalized);
+        cachedAllowedOrigins = new NormalizedOriginsCache(snapshot, immutable);
+        return immutable;
+    }
+
+    /**
+     * Evaluates whether {@code origin} is permitted under {@code corsConfig}.
+     * When {@code allowAllOrigins} is {@code false}, only origins matching an entry
+     * in {@code allowedOrigins} (trimmed, case-insensitive scheme+host) are allowed;
+     * an empty allowlist denies all cross-origin requests.
+     */
+    static boolean isOriginAllowed(String origin, Config.Server.Cors corsConfig) {
+        if (corsConfig == null || corsConfig.isAllowAllOrigins()) {
+            return true;
+        }
+        String normalizedOrigin = normalizeOrigin(origin);
+        if (normalizedOrigin == null) {
+            return false;
+        }
+        List<String> allowedOrigins = corsConfig.getAllowedOrigins();
+        if (allowedOrigins == null || allowedOrigins.isEmpty()) {
+            return false;
+        }
+        return getNormalizedAllowedOrigins(allowedOrigins).contains(normalizedOrigin);
+    }
+
+    private static boolean isSameOrigin(String origin, io.javalin.http.Context ctx) {
+        return isSameOrigin(origin, configService.getConfig().getServer());
+    }
+
+    /**
+     * Checks whether {@code origin} matches this bridge's own configured origin without trusting
+     * the incoming HTTP {@code Host} header (prevents DNS-rebinding bypasses).
+     */
+    static boolean isSameOrigin(String origin, Config.Server serverConfig) {
+        if (serverConfig == null) {
+            return false;
+        }
+        String normalizedOrigin = normalizeOrigin(origin);
+        if (normalizedOrigin == null) {
+            return false;
+        }
+        java.net.URI uri = java.net.URI.create(normalizedOrigin);
+        boolean tlsEnabled = serverConfig.getTls() != null && serverConfig.getTls().isEnabled();
+        String expectedScheme = tlsEnabled ? "https" : "http";
+        if (!expectedScheme.equals(uri.getScheme())) {
+            return false;
+        }
+        int originPort = uri.getPort();
+        if (originPort == -1) {
+            originPort = tlsEnabled ? 443 : 80;
+        }
+        if (originPort != serverConfig.getPort()) {
+            return false;
+        }
+        String originHost = stripBrackets(uri.getHost());
+        if (isLoopbackHost(originHost)) {
+            return true;
+        }
+        String configuredAddress = serverConfig.getAddress();
+        if (configuredAddress != null) {
+            String normalizedAddress = stripBrackets(configuredAddress.trim().toLowerCase(Locale.ROOT));
+            if (!normalizedAddress.isEmpty()
+                    && !"0.0.0.0".equals(normalizedAddress)
+                    && !"::".equals(normalizedAddress)
+                    && !"*".equals(normalizedAddress)) {
+                return normalizedAddress.equals(originHost);
+            }
+        }
+        return false;
+    }
+
+    private static String stripBrackets(String host) {
+        if (host != null && host.length() >= 2 && host.startsWith("[") && host.endsWith("]")) {
+            return host.substring(1, host.length() - 1);
+        }
+        return host;
+    }
+
+    private static boolean isLoopbackHost(String host) {
+        if (host == null) {
+            return false;
+        }
+        String h = stripBrackets(host.toLowerCase(Locale.ROOT));
+        return "127.0.0.1".equals(h) || "localhost".equals(h) || "::1".equals(h) || "0:0:0:0:0:0:0:1".equals(h);
+    }
+
+    /**
+     * Mask sensitive fields (authentication token, webhook secret, and endpoint passwords)
+     * in a config JSON before returning it via API.
      */
     private static String maskToken(String json) {
-        if (json == null) return json;
-        String masked = json.replaceAll("\"token\"\\s*:\\s*\"[^\"]*\"", "\"token\":\"" + MASKED_TOKEN + "\"");
-        masked = masked.replaceAll("\"secret\"\\s*:\\s*\"[^\"]*\"", "\"secret\":\"" + MASKED_TOKEN + "\"");
-        return masked;
+        return ConfigService.redactSecrets(json);
     }
 
     /**
@@ -717,8 +928,13 @@ public class Server implements WebSocketServerInterface {
      * HTTP API - Printer endpoints
      */
     private void registerPrinterEndpoints() {
-        // List OS printers (with offline/idle state)
+        // List OS printers (or virtual printers when mockMode is enabled)
         javalinServer.get("/system/printers.json", ctx -> {
+            if (configService.getConfig().getPrinter().isMockMode()) {
+                ctx.contentType(ContentType.APPLICATION_JSON)
+                        .result(objectMapper.writeValueAsString(PrinterWebSocketService.getMockPrinters()));
+                return;
+            }
             ArrayList<PrintServiceDTO> dtos = new ArrayList<>();
             for (PrintService service : PrinterJob.lookupPrintServices()) {
                 String state = "unknown";
@@ -748,6 +964,15 @@ public class Server implements WebSocketServerInterface {
         // List available paper trays for a specific printer
         javalinServer.get("/system/printers/{name}/trays.json", ctx -> {
             String printerName = ctx.pathParam("name");
+            if (configService.getConfig().getPrinter().isMockMode()) {
+                if (PrinterWebSocketService.findMockPrinterName(printerName) == null) {
+                    ctx.status(404).json(Map.of("error", "Printer not found: " + printerName));
+                    return;
+                }
+                ctx.contentType(ContentType.APPLICATION_JSON)
+                        .result(objectMapper.writeValueAsString(PrinterWebSocketService.getMockTrays()));
+                return;
+            }
             PrintService[] services = PrinterJob.lookupPrintServices();
             PrintService target = null;
             for (PrintService s : services) {
@@ -757,7 +982,7 @@ public class Server implements WebSocketServerInterface {
                 }
             }
             if (target == null) {
-                ctx.status(404).json("{\"error\": \"Printer not found: " + printerName.replace("\"", "'") + "\"}");
+                ctx.status(404).json(Map.of("error", "Printer not found: " + printerName));
                 return;
             }
 
@@ -777,7 +1002,7 @@ public class Server implements WebSocketServerInterface {
                 }
             } catch (Exception e) {
                 log.error("Failed to query trays for printer {}: {}", printerName, e.getMessage());
-                ctx.status(500).json("{\"error\": \"Failed to query trays: " + String.valueOf(e.getMessage()).replace("\"", "'") + "\"}");
+                ctx.status(500).json(Map.of("error", "Failed to query trays: " + String.valueOf(e.getMessage())));
                 return;
             }
 
@@ -787,21 +1012,46 @@ public class Server implements WebSocketServerInterface {
         // Submit print job
         javalinServer.post("/printer", ctx -> {
             if (printerWebSocketService == null || !configService.getConfig().getPrinter().isEnabled()) {
-                ctx.status(503).json("{\"error\": \"Printer service is disabled\"}");
+                ctx.status(503).json(Map.of("error", "Printer service is disabled"));
                 return;
             }
 
             String body = ctx.body();
-            log.info("HTTP print request received: {}", body);
+            int bodyBytes = ctx.contentLength() >= 0
+                    ? ctx.contentLength()
+                    : (body != null ? body.getBytes(StandardCharsets.UTF_8).length : 0);
 
             try {
                 PrintDocument printDocument = objectMapper.readValue(body, PrintDocument.class);
+                log.info("HTTP print request received: type={}, id={}, bytes={}",
+                        printDocument.getType(), printDocument.getId(), bodyBytes);
                 PrintResult result = printerWebSocketService.printDocument(printDocument);
                 ctx.contentType(ContentType.APPLICATION_JSON).result(objectMapper.writeValueAsString(result));
             } catch (Exception e) {
-                log.error("HTTP print error: {}", e.getMessage());
-                ctx.status(500).json(ERROR_JSON_PREFIX + String.valueOf(e.getMessage()).replace("\"", "'") + "\"}");
+                log.error("HTTP print error ({} bytes): {}", bodyBytes, e.getMessage());
+                ctx.status(500).json(Map.of("error", String.valueOf(e.getMessage())));
             }
+        });
+
+        // Mock / dry-run job inspection endpoints — ONLY active when global mockMode is enabled
+        javalinServer.get("/printer/mock/jobs", ctx -> {
+            if (!configService.getConfig().getPrinter().isMockMode()) {
+                ctx.status(404).json(Map.of("error", "Mock mode is not enabled"));
+                return;
+            }
+            List<MockPrintJobDTO> jobs = printerWebSocketService != null
+                    ? printerWebSocketService.getMockJobs()
+                    : Collections.emptyList();
+            ctx.contentType(ContentType.APPLICATION_JSON).result(objectMapper.writeValueAsString(jobs));
+        });
+
+        javalinServer.delete("/printer/mock/jobs", ctx -> {
+            if (!configService.getConfig().getPrinter().isMockMode()) {
+                ctx.status(404).json(Map.of("error", "Mock mode is not enabled"));
+                return;
+            }
+            int cleared = printerWebSocketService != null ? printerWebSocketService.clearMockJobs() : 0;
+            ctx.json(Map.of("status", "cleared", "cleared", cleared));
         });
 
         // List printer mappings
@@ -837,7 +1087,7 @@ public class Server implements WebSocketServerInterface {
             });
 
             if (!found[0]) {
-                ctx.status(404).json("{\"error\": \"Printer mapping not found: " + type + "\"}");
+                ctx.status(404).json(Map.of("error", "Printer mapping not found: " + type));
                 return;
             }
 
@@ -855,7 +1105,7 @@ public class Server implements WebSocketServerInterface {
             });
 
             if (!removed[0]) {
-                ctx.status(404).json("{\"error\": \"Printer mapping not found: " + type + "\"}");
+                ctx.status(404).json(Map.of("error", "Printer mapping not found: " + type));
                 return;
             }
 
@@ -922,7 +1172,7 @@ public class Server implements WebSocketServerInterface {
             });
 
             if (!found[0]) {
-                ctx.status(404).json("{\"error\": \"Serial mapping not found: " + type + "\"}");
+                ctx.status(404).json(Map.of("error", "Serial mapping not found: " + type));
                 return;
             }
 
@@ -940,7 +1190,7 @@ public class Server implements WebSocketServerInterface {
             });
 
             if (!removed[0]) {
-                ctx.status(404).json("{\"error\": \"Serial mapping not found: " + type + "\"}");
+                ctx.status(404).json(Map.of("error", "Serial mapping not found: " + type));
                 return;
             }
 
@@ -1007,12 +1257,46 @@ public class Server implements WebSocketServerInterface {
         javalinServer.post("/serial/{type}", ctx -> {
             String type = ctx.pathParam("type");
             String body = ctx.body();
-            log.info("HTTP serial write request received for type {}: {}", type, body);
+            int bodyBytes = ctx.contentLength() >= 0
+                    ? ctx.contentLength()
+                    : (body != null ? body.getBytes(StandardCharsets.UTF_8).length : 0);
+            log.info("HTTP serial write request received: type={}, bytes={}", type, bodyBytes);
 
             messageToService(SERIAL_PREFIX + type, body);
 
             ctx.contentType(ContentType.APPLICATION_JSON).result("{\"status\": \"submitted\"}");
         });
+    }
+
+    private void handleHealth(io.javalin.http.Context ctx) throws JsonProcessingException {
+        ObjectNode health = objectMapper.createObjectNode();
+        health.put("status", "UP");
+        health.put("appName", Constants.APP_NAME);
+        health.put("version", Constants.VERSION);
+        health.put("protocolVersion", "2.0");
+
+        Config currentConfig = configService.getConfig();
+        health.put("mockMode", currentConfig.getPrinter().isMockMode());
+        health.put("printerEnabled", currentConfig.getPrinter().isEnabled());
+        health.put("serialEnabled", currentConfig.getSerial().isEnabled());
+        health.put("uptimeMillis", System.currentTimeMillis() - START_TIME);
+
+        ObjectNode servicesNode = objectMapper.createObjectNode();
+        for (WebSocketServiceInterface svc : services) {
+            servicesNode.put(svc.getClass().getSimpleName(), true);
+        }
+        health.set("services", servicesNode);
+
+        int activeConnections = 0;
+        ObjectNode connectionsNode = objectMapper.createObjectNode();
+        for (Map.Entry<String, ConcurrentLinkedQueue<WsContext>> entry : socketChannelSubscriptions.entrySet()) {
+            connectionsNode.put(entry.getKey(), entry.getValue().size());
+            activeConnections += entry.getValue().size();
+        }
+        health.put("activeConnections", activeConnections);
+        health.set("connections", connectionsNode);
+
+        ctx.contentType(ContentType.APPLICATION_JSON).result(objectMapper.writeValueAsString(health));
     }
 
     /*
@@ -1021,11 +1305,12 @@ public class Server implements WebSocketServerInterface {
     private void registerSystemEndpoints() {
         // Serve app icon
         javalinServer.get("/icon.png", ctx -> {
-            var stream = getClass().getClassLoader().getResourceAsStream("icon.png");
-            if (stream != null) {
-                ctx.contentType("image/png").result(stream.readAllBytes());
-            } else {
-                ctx.status(404);
+            try (var stream = getClass().getClassLoader().getResourceAsStream("icon.png")) {
+                if (stream != null) {
+                    ctx.contentType("image/png").result(stream.readAllBytes());
+                } else {
+                    ctx.status(404);
+                }
             }
         });
 
@@ -1102,35 +1387,9 @@ public class Server implements WebSocketServerInterface {
             shutdownThread.start();
         });
 
-        // Health check
-        javalinServer.get("/system/health", ctx -> {
-            ObjectNode health = objectMapper.createObjectNode();
-            health.put("status", "UP");
-            health.put("appName", Constants.APP_NAME);
-            health.put("version", Constants.VERSION);
-
-            Config currentConfig = configService.getConfig();
-            health.put("printerEnabled", currentConfig.getPrinter().isEnabled());
-            health.put("serialEnabled", currentConfig.getSerial().isEnabled());
-            health.put("uptimeMillis", System.currentTimeMillis() - START_TIME);
-
-            ObjectNode servicesNode = objectMapper.createObjectNode();
-            for (WebSocketServiceInterface svc : services) {
-                servicesNode.put(svc.getClass().getSimpleName(), true);
-            }
-            health.set("services", servicesNode);
-
-            int activeConnections = 0;
-            ObjectNode connectionsNode = objectMapper.createObjectNode();
-            for (Map.Entry<String, ConcurrentLinkedQueue<WsContext>> entry : socketChannelSubscriptions.entrySet()) {
-                connectionsNode.put(entry.getKey(), entry.getValue().size());
-                activeConnections += entry.getValue().size();
-            }
-            health.put("activeConnections", activeConnections);
-            health.set("connections", connectionsNode);
-
-            ctx.contentType(ContentType.APPLICATION_JSON).result(objectMapper.writeValueAsString(health));
-        });
+        // Health check (both /health and /system/health return identical JSON without auth)
+        javalinServer.get("/health", this::handleHealth);
+        javalinServer.get("/system/health", this::handleHealth);
 
         // Send notification
         javalinServer.post("/system/notification", ctx -> {

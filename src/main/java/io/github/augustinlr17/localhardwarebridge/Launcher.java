@@ -34,6 +34,7 @@ public final class Launcher {
 
     public static void main(String[] args) throws Exception {
         AppHome.anchor();
+        parseCliArgs(args);
 
         // If we were just relaunched from a staged auto-update, verify this boot
         // of the new JAR — or roll back to the previous JAR after repeated failed
@@ -69,6 +70,23 @@ public final class Launcher {
             Server.main(args);
         } else {
             GUI.main(args);
+        }
+    }
+
+    /**
+     * Parses supported CLI flags into JVM system properties before configuration loads.
+     * Supports {@code --mock} / {@code --dry-run} (simulation mode) and {@code --server} (headless).
+     */
+    static void parseCliArgs(String[] args) {
+        if (args == null) {
+            return;
+        }
+        for (String arg : args) {
+            if ("--mock".equals(arg) || "--dry-run".equals(arg)) {
+                System.setProperty("lhb.mock", "true");
+            } else if ("--server".equals(arg)) {
+                System.setProperty("lhb.server", "true");
+            }
         }
     }
 
@@ -156,6 +174,9 @@ public final class Launcher {
         cmd.add(javaExec);
         if (Boolean.getBoolean("lhb.server")) {
             cmd.add("-Dlhb.server=true");
+        }
+        if (Boolean.getBoolean("lhb.mock")) {
+            cmd.add("-Dlhb.mock=true");
         }
         cmd.add("-cp");
         cmd.add(classpath);

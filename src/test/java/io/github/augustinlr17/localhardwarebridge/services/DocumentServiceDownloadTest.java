@@ -219,4 +219,40 @@ public class DocumentServiceDownloadTest {
         java.security.spec.PKCS8EncodedKeySpec spec = new java.security.spec.PKCS8EncodedKeySpec(der);
         return java.security.KeyFactory.getInstance("RSA").generatePrivate(spec);
     }
+
+    @Test
+    public void oversizedChunkedDownloadIsAbortedAndPartialFileDeleted() throws Throwable {
+        int previousLimit = ConfigService.getInstance().getConfig().getPrintJobs().getMaxPayloadBytes();
+        ConfigService.getInstance().getConfig().getPrintJobs().setMaxPayloadBytes(128);
+
+        byte[] oversized = new byte[1024];
+        java.util.Arrays.fill(oversized, (byte) 'Z');
+
+        com.sun.net.httpserver.HttpServer server = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            // Length 0 forces chunked transfer encoding (no Content-Length header)
+            exchange.sendResponseHeaders(200, 0);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(oversized);
+            }
+        });
+        server.start();
+        int port = server.getAddress().getPort();
+
+        try {
+            File outFile = new File(baseDir, "oversized-chunked.bin");
+            try {
+                invokeDownload(new java.net.URL("http://127.0.0.1:" + port + "/big.bin"), outFile);
+                fail("expected IOException when streamed download exceeds maxPayloadBytes");
+            } catch (IOException e) {
+                assertTrue("error must mention maxPayloadBytes: " + e.getMessage(),
+                        e.getMessage().contains("Payload exceeds maxPayloadBytes limit"));
+            }
+            assertFalse("partial downloaded file must be deleted on overflow", outFile.exists());
+        } finally {
+            server.stop(0);
+            ConfigService.getInstance().getConfig().getPrintJobs().setMaxPayloadBytes(previousLimit);
+        }
+    }
 }

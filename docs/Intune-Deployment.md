@@ -531,8 +531,8 @@ needed, active print jobs and serial connections are not disrupted.
      "autoAddUnknownType": false,
      "fallbackToDefault": true,
      "mappings": [
-       {"type": "MAIN", "name": "Lexmark XM3250 (2)", "autoRotate": false, "resetImageableArea": true, "forceDPI": 0},
-       {"type": "pdf",  "name": "Lexmark XM3250 (2)", "autoRotate": false, "resetImageableArea": true, "forceDPI": 0}
+       {"type": "MAIN", "name": "Office-Laser-Printer", "autoRotate": false, "resetImageableArea": true, "forceDPI": 0},
+       {"type": "pdf",  "name": "Office-Laser-Printer", "autoRotate": false, "resetImageableArea": true, "forceDPI": 0}
      ]
    }
    ```

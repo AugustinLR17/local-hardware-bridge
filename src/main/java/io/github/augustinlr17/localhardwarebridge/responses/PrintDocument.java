@@ -26,4 +26,7 @@ public class PrintDocument {
 
     /** Couleur (true) or noir et blanc (false). Null = printer default. */
     Boolean color;
+
+    /** Per-job dry-run / simulation flag. When true, validates and records without physical printing. */
+    @JsonProperty("dry_run") Boolean dryRun;
 }

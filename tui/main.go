@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -60,8 +61,20 @@ var (
 
 // httpClient is shared across all requests. A per-request context with its own
 // timeout is used on top of this for cancellation; the client timeout is a
-// backstop covering the entire request lifecycle.
-var httpClient = &http.Client{Timeout: 10 * time.Second}
+// backstop covering the entire request lifecycle. Cross-host redirects are
+// refused so X-Bridge-Token and Bearer credentials can never leak to another host.
+var httpClient = &http.Client{
+	Timeout: 10 * time.Second,
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("stopped after 10 redirects")
+		}
+		if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+			return fmt.Errorf("refusing cross-host redirect from %s to %s", via[0].URL.Host, req.URL.Host)
+		}
+		return nil
+	},
+}
 
 // requestTimeout bounds a single HTTP request via context.
 const requestTimeout = 8 * time.Second
@@ -69,11 +82,13 @@ const requestTimeout = 8 * time.Second
 type tickMsg time.Time
 
 type healthResp struct {
-	Status      string          `json:"status"`
-	AppName     string          `json:"appName"`
-	Version     string          `json:"version"`
-	Services    map[string]bool `json:"services"`
-	Connections map[string]int  `json:"connections"`
+	Status          string          `json:"status"`
+	AppName         string          `json:"appName"`
+	Version         string          `json:"version"`
+	ProtocolVersion string          `json:"protocolVersion,omitempty"`
+	MockMode        bool            `json:"mockMode,omitempty"`
+	Services        map[string]bool `json:"services"`
+	Connections     map[string]int  `json:"connections"`
 }
 
 type printerMapping struct {
@@ -88,6 +103,7 @@ type printerConfig struct {
 	Enabled         bool             `json:"enabled"`
 	AutoAddUnknown  bool             `json:"autoAddUnknownType"`
 	FallbackDefault bool             `json:"fallbackToDefault"`
+	MockMode        bool             `json:"mockMode,omitempty"`
 	Mappings        []printerMapping `json:"mappings"`
 }
 
@@ -284,18 +300,23 @@ func restartCmd(url, token string) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
 		defer cancel()
-		if err := fetchJSON(ctx, http.MethodPost, url+"/system/restart.json", token, bytes.NewReader([]byte("{}")), nil); err != nil {
+		headers := map[string]string{"X-Confirm": "true"}
+		if err := fetchJSONWithHeaders(ctx, http.MethodPost, url+"/system/restart.json?confirm=true", token, headers, bytes.NewReader([]byte("{}")), nil); err != nil {
 			return errMsg{err: err.Error()}
 		}
 		return actionMsg{msg: "Server restart requested"}
 	}
 }
 
-// fetchJSON issues an HTTP request with the shared client, attaching the bearer
-// token (if any) and a JSON content type for bodies. Non-2xx responses become
+// fetchJSON issues an HTTP request with the shared client, attaching auth
+// headers (if any) and a JSON content type for bodies. Non-2xx responses become
 // errors carrying the endpoint and a bounded snippet of the response body. When
 // v is nil the body is discarded.
 func fetchJSON(ctx context.Context, method, url, token string, body io.Reader, v interface{}) error {
+	return fetchJSONWithHeaders(ctx, method, url, token, nil, body, v)
+}
+
+func fetchJSONWithHeaders(ctx context.Context, method, url, token string, headers map[string]string, body io.Reader, v interface{}) error {
 	req, err := http.NewRequestWithContext(ctx, method, url, body)
 	if err != nil {
 		return fmt.Errorf("building request for %s: %w", url, err)
@@ -305,6 +326,10 @@ func fetchJSON(ctx context.Context, method, url, token string, body io.Reader, v
 	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("X-Bridge-Token", token)
+	}
+	for k, val := range headers {
+		req.Header.Set(k, val)
 	}
 
 	resp, err := httpClient.Do(req)
@@ -319,6 +344,7 @@ func fetchJSON(ctx context.Context, method, url, token string, body io.Reader, v
 	}
 
 	if v == nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil
 	}
 
@@ -501,12 +527,22 @@ func (m model) renderDashboard() string {
 
 	s := styleHeader.Render(" System Status ")
 	s += "\n\n"
-	s += fmt.Sprintf("  %s %s  •  %s v%s\n", statusStyle.Render(statusIcon), statusStyle.Render(m.health.Status), m.health.AppName, m.health.Version)
+	s += fmt.Sprintf("  %s %s  •  %s v%s", statusStyle.Render(statusIcon), statusStyle.Render(m.health.Status), m.health.AppName, m.health.Version)
+	if m.health.MockMode {
+		s += "  " + styleWarning.Render("[MOCK MODE]")
+	}
+	s += "\n"
 
 	s += "\n"
 	s += styleHeader.Render(" Services ")
 	s += "\n\n"
-	for name, active := range m.health.Services {
+	serviceNames := make([]string, 0, len(m.health.Services))
+	for name := range m.health.Services {
+		serviceNames = append(serviceNames, name)
+	}
+	sort.Strings(serviceNames)
+	for _, name := range serviceNames {
+		active := m.health.Services[name]
 		icon := "●"
 		if active {
 			s += fmt.Sprintf("  %s %s\n", styleSuccess.Render(icon), styleValue.Render(name))
@@ -521,7 +557,13 @@ func (m model) renderDashboard() string {
 	if len(m.health.Connections) == 0 {
 		s += styleDim.Render("  No active connections\n")
 	} else {
-		for ch, count := range m.health.Connections {
+		channels := make([]string, 0, len(m.health.Connections))
+		for ch := range m.health.Connections {
+			channels = append(channels, ch)
+		}
+		sort.Strings(channels)
+		for _, ch := range channels {
+			count := m.health.Connections[ch]
 			s += fmt.Sprintf("  %s  %d client(s)\n", styleKey.Render(ch), count)
 		}
 	}
@@ -635,6 +677,7 @@ func (m model) renderConfig() string {
 	s += "\n\n"
 	s += styleDim.Render("  GET  ") + styleValue.Render("/config.json") + "\n"
 	s += styleDim.Render("  PUT  ") + styleValue.Render("/config.json") + "\n"
+	s += styleDim.Render("  GET  ") + styleValue.Render("/health") + "\n"
 	s += styleDim.Render("  GET  ") + styleValue.Render("/system/health") + "\n"
 	s += styleDim.Render("  GET  ") + styleValue.Render("/system/version.json") + "\n"
 	s += styleDim.Render("  GET  ") + styleValue.Render("/system/printers.json") + "\n"
@@ -646,7 +689,7 @@ func (m model) renderConfig() string {
 	s += styleDim.Render("  POST ") + styleValue.Render("/serial/mappings") + "\n"
 	s += styleDim.Render("  PUT  ") + styleValue.Render("/serial/enabled") + "\n"
 	s += styleDim.Render("  GET  ") + styleValue.Render("/serial/status") + "\n"
-	s += styleDim.Render("  POST ") + styleValue.Render("/system/restart.json") + "\n"
+	s += styleDim.Render("  POST ") + styleValue.Render("/system/restart.json?confirm=true") + "\n"
 
 	s += "\n"
 	s += styleHeader.Render(" Server ")
