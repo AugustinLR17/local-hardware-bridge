@@ -75,8 +75,8 @@ LHB_MOCK=true java -Dlhb.server=true -jar local-hardware-bridge-*.jar
 # or via CLI flag:
 java -Dlhb.server=true -jar local-hardware-bridge-*.jar --mock
 
-# Terminal admin dashboard
-./lhb-tui --server http://127.0.0.1:57212 --token "$LHB_TOKEN"
+# Terminal admin dashboard (env var preferred over optional --token flag for process-list hygiene)
+LHB_TOKEN="my-secret-token" ./lhb-tui --server http://127.0.0.1:57212
 ```
 
 ---

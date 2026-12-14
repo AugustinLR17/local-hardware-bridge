@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -60,8 +61,20 @@ var (
 
 // httpClient is shared across all requests. A per-request context with its own
 // timeout is used on top of this for cancellation; the client timeout is a
-// backstop covering the entire request lifecycle.
-var httpClient = &http.Client{Timeout: 10 * time.Second}
+// backstop covering the entire request lifecycle. Cross-host redirects are
+// refused so X-Bridge-Token and Bearer credentials can never leak to another host.
+var httpClient = &http.Client{
+	Timeout: 10 * time.Second,
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("stopped after 10 redirects")
+		}
+		if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+			return fmt.Errorf("refusing cross-host redirect from %s to %s", via[0].URL.Host, req.URL.Host)
+		}
+		return nil
+	},
+}
 
 // requestTimeout bounds a single HTTP request via context.
 const requestTimeout = 8 * time.Second
@@ -331,6 +344,7 @@ func fetchJSONWithHeaders(ctx context.Context, method, url, token string, header
 	}
 
 	if v == nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil
 	}
 
@@ -522,7 +536,13 @@ func (m model) renderDashboard() string {
 	s += "\n"
 	s += styleHeader.Render(" Services ")
 	s += "\n\n"
-	for name, active := range m.health.Services {
+	serviceNames := make([]string, 0, len(m.health.Services))
+	for name := range m.health.Services {
+		serviceNames = append(serviceNames, name)
+	}
+	sort.Strings(serviceNames)
+	for _, name := range serviceNames {
+		active := m.health.Services[name]
 		icon := "●"
 		if active {
 			s += fmt.Sprintf("  %s %s\n", styleSuccess.Render(icon), styleValue.Render(name))
@@ -537,7 +557,13 @@ func (m model) renderDashboard() string {
 	if len(m.health.Connections) == 0 {
 		s += styleDim.Render("  No active connections\n")
 	} else {
-		for ch, count := range m.health.Connections {
+		channels := make([]string, 0, len(m.health.Connections))
+		for ch := range m.health.Connections {
+			channels = append(channels, ch)
+		}
+		sort.Strings(channels)
+		for _, ch := range channels {
+			count := m.health.Connections[ch]
 			s += fmt.Sprintf("  %s  %d client(s)\n", styleKey.Render(ch), count)
 		}
 	}
