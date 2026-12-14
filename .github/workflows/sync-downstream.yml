@@ -26,8 +26,13 @@ jobs:
 
       - name: Validate downstream credentials
         env:
+          DOWNSTREAM_REPO: ${{ vars.DOWNSTREAM_REPO }}
           DOWNSTREAM_TOKEN: ${{ secrets.DOWNSTREAM_TOKEN }}
         run: |
+          if [[ ! "${DOWNSTREAM_REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid DOWNSTREAM_REPO format (expected owner/repo): ${DOWNSTREAM_REPO}"
+            exit 1
+          fi
           if [ -z "${DOWNSTREAM_TOKEN}" ]; then
             echo "::error::DOWNSTREAM_REPO is configured but secrets.DOWNSTREAM_TOKEN is missing."
             exit 1
