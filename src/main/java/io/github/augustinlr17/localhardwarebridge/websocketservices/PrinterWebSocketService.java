@@ -11,7 +11,10 @@ import org.apache.pdfbox.pdmodel.common.PDRectangle;
 import org.apache.pdfbox.printing.PDFPrintable;
 import org.apache.pdfbox.printing.Scaling;
 import io.github.augustinlr17.localhardwarebridge.dtos.Config;
+import io.github.augustinlr17.localhardwarebridge.dtos.MockPrintJobDTO;
 import io.github.augustinlr17.localhardwarebridge.dtos.NotificationDTO;
+import io.github.augustinlr17.localhardwarebridge.dtos.PrintServiceDTO;
+import io.github.augustinlr17.localhardwarebridge.dtos.PrinterTrayDTO;
 import io.github.augustinlr17.localhardwarebridge.interfaces.WebSocketServerInterface;
 import io.github.augustinlr17.localhardwarebridge.interfaces.WebSocketServiceInterface;
 import io.github.augustinlr17.localhardwarebridge.responses.PrintDocument;
@@ -32,7 +35,13 @@ import java.io.File;
 import java.net.MalformedURLException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
@@ -66,6 +75,68 @@ public class PrinterWebSocketService implements WebSocketServiceInterface {
     private static final Pattern IMAGE_EXT_PATTERN = Pattern.compile("^.*\\.(jpg|jpeg|png|gif)$");
     private static final Pattern PDF_EXT_PATTERN = Pattern.compile("^.*\\.(pdf)$");
     private static final Pattern HAS_EXT_PATTERN = Pattern.compile("^.*\\.[a-z0-9]{1,10}$");
+
+    private static final int MIN_QTY = 1;
+    private static final int MAX_QTY = 1000;
+    public static final int MAX_MOCK_JOBS = 100;
+
+    private static final List<PrintServiceDTO> MOCK_PRINTERS = List.of(
+            new PrintServiceDTO("Mock-A4-Laser", "Virtual A4 Laser Printer (Mock Mode)", true, "IDLE"),
+            new PrintServiceDTO("Mock-Thermal-80mm", "Virtual 80mm ESC/POS Thermal Printer (Mock Mode)", true, "IDLE"),
+            new PrintServiceDTO("Mock-ZPL-Label", "Virtual ZPL Label Printer (Mock Mode)", true, "IDLE")
+    );
+
+    private static final List<PrinterTrayDTO> MOCK_TRAYS = List.of(
+            new PrinterTrayDTO("MAIN", "Main Tray"),
+            new PrinterTrayDTO("MANUAL", "Manual Feed"),
+            new PrinterTrayDTO("TOP", "Top Tray")
+    );
+
+    // Bounded thread-safe in-memory ring buffer for simulated (mock / dry-run) jobs.
+    private final Deque<MockPrintJobDTO> mockJobs = new ArrayDeque<>();
+
+    public static List<PrintServiceDTO> getMockPrinters() {
+        return MOCK_PRINTERS;
+    }
+
+    public static List<PrinterTrayDTO> getMockTrays() {
+        return MOCK_TRAYS;
+    }
+
+    public static String findMockPrinterName(String name) {
+        if (name == null || name.isBlank()) {
+            return null;
+        }
+        for (PrintServiceDTO dto : MOCK_PRINTERS) {
+            if (dto.getName().equalsIgnoreCase(name.trim())) {
+                return dto.getName();
+            }
+        }
+        return null;
+    }
+
+    private void recordMockJob(MockPrintJobDTO job) {
+        synchronized (mockJobs) {
+            while (mockJobs.size() >= MAX_MOCK_JOBS) {
+                mockJobs.removeFirst();
+            }
+            mockJobs.addLast(job);
+        }
+    }
+
+    public List<MockPrintJobDTO> getMockJobs() {
+        synchronized (mockJobs) {
+            return new ArrayList<>(mockJobs);
+        }
+    }
+
+    public int clearMockJobs() {
+        synchronized (mockJobs) {
+            int cleared = mockJobs.size();
+            mockJobs.clear();
+            return cleared;
+        }
+    }
 
     public PrinterWebSocketService() {
         log.info("Starting PrinterWebSocketService");
@@ -117,50 +188,222 @@ public class PrinterWebSocketService implements WebSocketServiceInterface {
         synchronized (printLock) {
             log.info("Printing Document {}, {}", printDocument.getType(), printDocument.getUrl());
 
+            boolean globalMockMode = configService.getConfig().getPrinter().isMockMode();
+            boolean isDryRun = globalMockMode || Boolean.TRUE.equals(printDocument.getDryRun());
             PrinterSearchResult printerSearchResult = null;
-        try {
-            printerSearchResult = searchPrinterForType(printDocument.getType());
+            try {
+                int effectiveQty = validateAndResolveQty(printDocument);
 
-            server.messageToService("/notification", objectMapper.writeValueAsString(new NotificationDTO("INFO", "Printing " + printDocument.getType(), printDocument.getUrl())));
+                if (isDryRun) {
+                    PrintResult result = executeDryRun(printDocument, effectiveQty);
+                    if (server != null) {
+                        server.messageToService("/notification", objectMapper.writeValueAsString(
+                                new NotificationDTO("INFO", "Dry-Run Print " + printDocument.getType(), result.getMessage())));
+                        server.messageToServer(getChannel(), objectMapper.writeValueAsString(result));
+                    }
+                    return result;
+                }
 
-            if (isRaw(printDocument)) {
-                printRawWithFallback(printDocument, printerSearchResult);
-            } else if (isImage(printDocument)) {
-                printImageWithFallback(printDocument, printerSearchResult);
-            } else if (isPDF(printDocument)) {
-                printPDFWithFallback(printDocument, printerSearchResult);
-            } else {
-                throw new Exception("Unknown file type: " + printDocument.getUrl());
-            }
+                printerSearchResult = searchPrinterForType(printDocument.getType());
 
-            PrintResult result = new PrintResult(true, "Success", printDocument.getId(), printerSearchResult.getName());
-            server.messageToServer(getChannel(), objectMapper.writeValueAsString(result));
-            return result;
-        } catch (Exception e) {
-            String errorMessage = e.getMessage();
+                if (server != null) {
+                    server.messageToService("/notification", objectMapper.writeValueAsString(new NotificationDTO("INFO", "Printing " + printDocument.getType(), printDocument.getUrl())));
+                }
 
-            if (e instanceof PrinterAbortException) {
-                errorMessage = "Printing aborted";
-            }
+                if (isRaw(printDocument)) {
+                    printRawWithFallback(printDocument, printerSearchResult);
+                } else if (isImage(printDocument)) {
+                    printImageWithFallback(printDocument, printerSearchResult);
+                } else if (isPDF(printDocument)) {
+                    printPDFWithFallback(printDocument, printerSearchResult);
+                } else {
+                    throw new Exception("Unknown file type: " + printDocument.getUrl());
+                }
 
-            log.error("Print Error: {}, {}", e.getClass().getName(), errorMessage);
+                PrintResult result = new PrintResult(true, "Success", printDocument.getId(), printerSearchResult.getName());
+                if (server != null) {
+                    server.messageToServer(getChannel(), objectMapper.writeValueAsString(result));
+                }
+                return result;
+            } catch (Exception e) {
+                String errorMessage = e.getMessage();
 
-            server.messageToService("/notification", objectMapper.writeValueAsString(new NotificationDTO("ERROR", "Print Error " + printDocument.getType(), String.valueOf(errorMessage))));
+                if (e instanceof PrinterAbortException) {
+                    errorMessage = "Printing aborted";
+                }
 
-            PrintResult result = new PrintResult(false, errorMessage, printDocument.getId(), printerSearchResult != null ? printerSearchResult.getName() : null);
-            server.messageToServer(getChannel(), objectMapper.writeValueAsString(result));
-            return result;
-        } finally {
-            // Always clean up the prepared/downloaded file for non-raw prints (success or
-            // failure) so the downloads/ directory does not grow unbounded.
-            if (!isRaw(printDocument)) {
-                try {
-                    documentService.deleteDocument(printDocument);
-                } catch (Exception deleteEx) {
-                    log.warn("Failed to delete document after print: {}", String.valueOf(deleteEx.getMessage()));
+                log.error("Print Error: {}, {}", e.getClass().getName(), errorMessage);
+
+                if (server != null) {
+                    server.messageToService("/notification", objectMapper.writeValueAsString(new NotificationDTO("ERROR", "Print Error " + printDocument.getType(), String.valueOf(errorMessage))));
+                }
+
+                PrintResult result = new PrintResult(false, errorMessage, printDocument.getId(), printerSearchResult != null ? printerSearchResult.getName() : null);
+                if (isDryRun) {
+                    result.setDryRun(true);
+                }
+                if (server != null) {
+                    server.messageToServer(getChannel(), objectMapper.writeValueAsString(result));
+                }
+                return result;
+            } finally {
+                // Always clean up the prepared/downloaded file for non-raw physical prints (success or
+                // failure) so the downloads/ directory does not grow unbounded.
+                if (!isDryRun && !isRaw(printDocument)) {
+                    try {
+                        documentService.deleteDocument(printDocument);
+                    } catch (Exception deleteEx) {
+                        log.warn("Failed to delete document after print: {}", String.valueOf(deleteEx.getMessage()));
+                    }
                 }
             }
         }
+    }
+
+    private static int validateAndResolveQty(PrintDocument printDocument) {
+        Integer qty = printDocument.getQty();
+        if (qty == null) {
+            return 1;
+        }
+        if (qty < MIN_QTY || qty > MAX_QTY) {
+            throw new IllegalArgumentException(
+                    "Invalid qty: " + qty + " (must be between " + MIN_QTY + " and " + MAX_QTY + ")");
+        }
+        return qty;
+    }
+
+    private PrintResult executeDryRun(PrintDocument printDocument, int effectiveQty) throws Exception {
+        String resolvedPrinter = resolveMockPrinterName(printDocument.getType());
+
+        boolean hasRaw = printDocument.getRawContent() != null && !printDocument.getRawContent().isBlank();
+        boolean hasFile = printDocument.getFileContent() != null && !printDocument.getFileContent().isBlank();
+        boolean hasUrl = printDocument.getUrl() != null && !printDocument.getUrl().isBlank();
+
+        if (!hasRaw && !hasFile && !hasUrl) {
+            throw new IllegalArgumentException("Print document must provide raw_content, file_content, or url");
+        }
+
+        String format;
+        int payloadBytes = 0;
+        if (hasRaw) {
+            byte[] decoded = decodeStrictBase64(printDocument.getRawContent(), "raw_content");
+            payloadBytes = decoded.length;
+            format = "raw";
+        } else if (hasFile) {
+            byte[] decoded = decodeStrictBase64(printDocument.getFileContent(), "file_content");
+            payloadBytes = decoded.length;
+            if (isPDF(printDocument)) {
+                format = "pdf";
+            } else if (isImage(printDocument)) {
+                format = "image";
+            } else {
+                throw new IllegalArgumentException("Unknown file type: " + printDocument.getUrl());
+            }
+        } else {
+            validateDryRunUrl(printDocument.getUrl());
+            if (isPDF(printDocument)) {
+                format = "pdf";
+            } else if (isImage(printDocument)) {
+                format = "image";
+            } else {
+                throw new IllegalArgumentException("Unknown file type: " + printDocument.getUrl());
+            }
+        }
+
+        String jobId = printDocument.getUuid() != null ? printDocument.getUuid().toString() : UUID.randomUUID().toString();
+        recordMockJob(new MockPrintJobDTO(
+                jobId,
+                printDocument.getId(),
+                printDocument.getType(),
+                resolvedPrinter,
+                format,
+                effectiveQty,
+                payloadBytes,
+                printDocument.getUrl(),
+                printDocument.getDuplex(),
+                printDocument.getColor(),
+                printDocument.getPaperTray(),
+                true,
+                System.currentTimeMillis()
+        ));
+
+        log.info("Dry-run print recorded: jobId={}, type={}, printer={}, format={}, qty={}, bytes={}",
+                jobId, printDocument.getType(), resolvedPrinter, format, effectiveQty, payloadBytes);
+
+        PrintResult result = new PrintResult(
+                true,
+                "Dry-run simulated " + format + " print to " + resolvedPrinter,
+                printDocument.getId(),
+                resolvedPrinter,
+                jobId,
+                false
+        );
+        result.setDryRun(true);
+        return result;
+    }
+
+    private String resolveMockPrinterName(String type) throws PrinterException {
+        if (type == null || type.isBlank()) {
+            throw new PrinterException("No printer mapping found for type: " + type);
+        }
+
+        Config.Printer printerCfg = configService.getConfig().getPrinter();
+        Optional<Config.PrinterMapping> mappingOpt = printerCfg.getMappings().stream()
+                .filter(it -> it.getType() != null && it.getType().equalsIgnoreCase(type))
+                .findFirst();
+
+        if (mappingOpt.isPresent()) {
+            String mappedName = mappingOpt.get().getName();
+            if (mappedName == null || mappedName.isBlank()) {
+                throw new PrinterException("Printer not found on system: " + mappedName + " (mapped to type: " + type + ")");
+            }
+            return mappedName;
+        }
+
+        // Allow targeting a virtual mock printer directly by name without explicit mapping
+        String directMock = findMockPrinterName(type);
+        if (directMock != null) {
+            return directMock;
+        }
+
+        if (printerCfg.isAutoAddUnknownType()) {
+            if (printerCfg.getMappings().stream().noneMatch(it -> it.getType() != null && it.getType().equalsIgnoreCase(type))) {
+                configService.addPrintTypeToList(type);
+            }
+        }
+
+        if (printerCfg.isFallbackToDefault()) {
+            return MOCK_PRINTERS.get(0).getName();
+        }
+
+        throw new PrinterException("No printer mapping found for type: " + type);
+    }
+
+    private static byte[] decodeStrictBase64(String b64, String fieldName) {
+        String compact = b64.replaceAll("\\s+", "");
+        if (compact.isEmpty()) {
+            throw new IllegalArgumentException("Empty Base64 payload in " + fieldName);
+        }
+        try {
+            byte[] decoded = java.util.Base64.getDecoder().decode(compact);
+            if (decoded.length == 0) {
+                throw new IllegalArgumentException("Empty decoded payload in " + fieldName);
+            }
+            return decoded;
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("Invalid Base64 in " + fieldName + ": " + e.getMessage(), e);
+        }
+    }
+
+    private static void validateDryRunUrl(String urlStr) {
+        try {
+            URL url = new URL(urlStr);
+            String protocol = url.getProtocol() == null ? "" : url.getProtocol().toLowerCase(Locale.ROOT);
+            if (!"http".equals(protocol) && !"https".equals(protocol)) {
+                throw new IllegalArgumentException("Unsupported URL scheme: " + url.getProtocol());
+            }
+        } catch (MalformedURLException e) {
+            throw new IllegalArgumentException("Invalid URL: " + urlStr, e);
         }
     }
 
@@ -489,7 +732,7 @@ public class PrinterWebSocketService implements WebSocketServiceInterface {
         book.append(printable, pageFormat);
         job.setPageable(book);
         job.setJobName("raw-converted-" + printDocument.getType());
-        job.setCopies(printDocument.getQty());
+        job.setCopies(validateAndResolveQty(printDocument));
         job.print(buildPrintAttributes(printDocument));
 
         long timeFinish = System.currentTimeMillis();
@@ -555,7 +798,7 @@ public class PrinterWebSocketService implements WebSocketServiceInterface {
 
             job.setPageable(book);
             job.setJobName(pdfFile.getName());
-            job.setCopies(printDocument.getQty());
+            job.setCopies(validateAndResolveQty(printDocument));
             job.print(buildPrintAttributes(printDocument));
 
             long timeFinish = System.currentTimeMillis();
@@ -778,7 +1021,7 @@ public class PrinterWebSocketService implements WebSocketServiceInterface {
 
         job.setPageable(book);
         job.setJobName(filename);
-        job.setCopies(printDocument.getQty());
+        job.setCopies(validateAndResolveQty(printDocument));
         job.print(buildPrintAttributes(printDocument));
 
         long timeFinish = System.currentTimeMillis();
@@ -824,7 +1067,7 @@ public class PrinterWebSocketService implements WebSocketServiceInterface {
 
             job.setPageable(book);
             job.setJobName(filename);
-            job.setCopies(printDocument.getQty());
+            job.setCopies(validateAndResolveQty(printDocument));
             job.print(buildPrintAttributes(printDocument));
 
             long timeFinish = System.currentTimeMillis();

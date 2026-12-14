@@ -50,6 +50,8 @@ public class GUI implements WebSocketServiceInterface {
         // again in case GUI is used as a direct entry point (e.g. running the JAR with
         // -cp). Anchoring is idempotent and a no-op outside a packaged JAR.
         AppHome.anchor();
+        Launcher.parseCliArgs(args);
+        configService.applyEnvironmentOverrides();
 
         String os = System.getProperty(OS_NAME_PROP, "").toLowerCase(Locale.ROOT);
         boolean forceServer = Boolean.getBoolean("lhb.server");
@@ -549,32 +551,68 @@ public class GUI implements WebSocketServiceInterface {
         }
     }
 
+    /**
+     * Strips control characters (including CR/LF) from desktop notification text so
+     * OS notification commands ({@code osascript}, {@code notify-send}) cannot be broken
+     * or injected via untrusted print/notification payloads.
+     */
+    static String sanitizeNotificationText(String text) {
+        if (text == null) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(text.length());
+        boolean lastWasSpace = false;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == '\r' || c == '\n' || c == '\t') {
+                if (!lastWasSpace) {
+                    sb.append(' ');
+                    lastWasSpace = true;
+                }
+            } else if (c >= 0x20 && c != 0x7F) {
+                sb.append(c);
+                lastWasSpace = (c == ' ');
+            }
+        }
+        return sb.toString().trim();
+    }
+
+    static String buildMacOsNotificationScript(String title, String message, TrayIcon.MessageType messageType) {
+        String escapedMessage = sanitizeNotificationText(message).replace("\\", "\\\\").replace("\"", "\\\"");
+        String escapedTitle = sanitizeNotificationText(title).replace("\\", "\\\\").replace("\"", "\\\"");
+        if (messageType == TrayIcon.MessageType.ERROR) {
+            return "display notification \"" + escapedMessage + "\" with title \"" + escapedTitle + "\" sound name \"Sosumi\"";
+        }
+        return "display notification \"" + escapedMessage + "\" with title \"" + escapedTitle + "\"";
+    }
+
+    static String[] buildLinuxNotifyCommand(String title, String message, TrayIcon.MessageType messageType) {
+        String urgency = switch (messageType) {
+            case ERROR -> "critical";
+            case WARNING -> "normal";
+            default -> "low";
+        };
+        return new String[]{
+            "notify-send", "-u", urgency, "--",
+            sanitizeNotificationText(title),
+            sanitizeNotificationText(message)
+        };
+    }
+
     public void notify(String title, String message, TrayIcon.MessageType messageType) {
         try {
             String os = System.getProperty(OS_NAME_PROP, "").toLowerCase(Locale.ROOT);
             if (os.contains("linux")) {
-                // Use notify-send (libnotify) on Linux
-                String urgency = switch (messageType) {
-                    case ERROR -> "critical";
-                    case WARNING -> "normal";
-                    default -> "low";
-                };
-                ProcessBuilder pb = new ProcessBuilder("notify-send", "-u", urgency, title, message);
+                // Use notify-send (libnotify) on Linux with '--' option terminator
+                ProcessBuilder pb = new ProcessBuilder(buildLinuxNotifyCommand(title, message, messageType));
                 pb.redirectErrorStream(true).start().waitFor();
             } else if (os.contains("mac")) {
-                // Use osascript for native macOS notifications
-                String escapedMessage = message.replace("\\", "\\\\").replace("\"", "\\\"");
-                String escapedTitle = title.replace("\\", "\\\\").replace("\"", "\\\"");
-                String script;
-                if (messageType == TrayIcon.MessageType.ERROR) {
-                    script = "display notification \"" + escapedMessage + "\" with title \"" + escapedTitle + "\" sound name \"Sosumi\"";
-                } else {
-                    script = "display notification \"" + escapedMessage + "\" with title \"" + escapedTitle + "\"";
-                }
+                // Use osascript for native macOS notifications (control chars stripped)
+                String script = buildMacOsNotificationScript(title, message, messageType);
                 ProcessBuilder pb = new ProcessBuilder("osascript", "-e", script);
                 pb.redirectErrorStream(true).start().waitFor();
             } else if (trayIcon != null) {
-                trayIcon.displayMessage(title, message, messageType);
+                trayIcon.displayMessage(sanitizeNotificationText(title), sanitizeNotificationText(message), messageType);
             } else {
                 log.info("Notification: {} - {}", title, message);
             }

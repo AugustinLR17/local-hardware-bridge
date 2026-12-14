@@ -15,16 +15,29 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.regex.Pattern;
 
 @Log4j2
 public class ConfigService {
     @Getter
     private static final ConfigService instance = new ConfigService();
 
+    public static final String MASKED_SECRET = "***";
+
     private static final String CONFIG_FILENAME = "config.json";
     private static final String PRINTER_PLACEHOLDER = "";
+
+    private static final Pattern TOKEN_SECRET_PATTERN =
+            Pattern.compile("\"token\"\\s*:\\s*\"(?:[^\"\\\\]|\\\\.)+\"");
+    private static final Pattern WEBHOOK_SECRET_PATTERN =
+            Pattern.compile("\"secret\"\\s*:\\s*\"(?:[^\"\\\\]|\\\\.)+\"");
+    private static final Pattern PASSWORD_SECRET_PATTERN =
+            Pattern.compile("\"password\"\\s*:\\s*\"(?:[^\"\\\\]|\\\\.)+\"");
 
     private final ObjectMapper objectMapper = new ObjectMapper()
             .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
@@ -43,11 +56,144 @@ public class ConfigService {
             log.warn("Failed loading config, creating new file");
             save();
         }
+        applyEnvironmentOverrides();
+    }
+
+    /**
+     * Redacts sensitive secret string values ({@code token}, {@code secret}, {@code password})
+     * in a JSON payload before logging or returning over HTTP. Null and empty values are kept intact.
+     */
+    public static String redactSecrets(String json) {
+        if (json == null) {
+            return null;
+        }
+        String masked = TOKEN_SECRET_PATTERN.matcher(json).replaceAll("\"token\":\"" + MASKED_SECRET + "\"");
+        masked = WEBHOOK_SECRET_PATTERN.matcher(masked).replaceAll("\"secret\":\"" + MASKED_SECRET + "\"");
+        masked = PASSWORD_SECRET_PATTERN.matcher(masked).replaceAll("\"password\":\"" + MASKED_SECRET + "\"");
+        return masked;
+    }
+
+    /**
+     * Applies optional environment variable and {@code -Dlhb.*} system property overrides
+     * in memory without overwriting {@code config.json} on disk.
+     */
+    public synchronized void applyEnvironmentOverrides() {
+        applyEnvironmentOverrides(config.get(), System::getenv, System::getProperty);
+    }
+
+    static void applyEnvironmentOverrides(Config target,
+                                          Function<String, String> envLookup,
+                                          Function<String, String> propLookup) {
+        if (target == null) {
+            return;
+        }
+
+        String bind = resolveOverride(envLookup, propLookup, "LHB_BIND", "lhb.bind");
+        if (bind != null && !bind.isBlank()) {
+            target.getServer().setBind(bind.trim());
+            log.info("Applied LHB_BIND override: {}", bind.trim());
+        }
+
+        String portStr = resolveOverride(envLookup, propLookup, "LHB_PORT", "lhb.port");
+        if (portStr != null && !portStr.isBlank()) {
+            try {
+                int port = Integer.parseInt(portStr.trim());
+                if (port >= 1 && port <= 65535) {
+                    target.getServer().setPort(port);
+                    log.info("Applied LHB_PORT override: {}", port);
+                } else {
+                    log.warn("Ignoring out-of-range LHB_PORT override (must be 1-65535): {}", portStr.trim());
+                }
+            } catch (NumberFormatException e) {
+                log.warn("Ignoring invalid LHB_PORT override: {}", portStr.trim());
+            }
+        }
+
+        String token = resolveOverride(envLookup, propLookup, "LHB_TOKEN", "lhb.token");
+        if (token != null && !token.isBlank()) {
+            target.getServer().getAuthentication().setEnabled(true);
+            target.getServer().getAuthentication().setToken(token);
+            log.info("Applied LHB_TOKEN override (authentication enabled)");
+        }
+
+        String origins = resolveOverride(envLookup, propLookup,
+                "LHB_ALLOWED_ORIGINS", "lhb.allowedOrigins", "lhb.allowed-origins");
+        if (origins != null) {
+            List<String> parsed = new ArrayList<>();
+            for (String part : origins.split(",")) {
+                String trimmed = part.trim();
+                if (!trimmed.isEmpty()) {
+                    parsed.add(trimmed);
+                }
+            }
+            target.getServer().getCors().setAllowAllOrigins(false);
+            target.getServer().getCors().setAllowedOrigins(parsed);
+            log.info("Applied LHB_ALLOWED_ORIGINS override ({} origin(s), allowAllOrigins=false)", parsed.size());
+        }
+
+        String mock = resolveOverride(envLookup, propLookup, "LHB_MOCK", "lhb.mock");
+        if (mock != null && !mock.isBlank()) {
+            String trimmed = mock.trim();
+            if ("true".equalsIgnoreCase(trimmed) || "1".equals(trimmed)) {
+                target.getPrinter().setMockMode(true);
+                log.info("Applied LHB_MOCK override: mockMode=true");
+            } else if ("false".equalsIgnoreCase(trimmed) || "0".equals(trimmed)) {
+                target.getPrinter().setMockMode(false);
+                log.info("Applied LHB_MOCK override: mockMode=false");
+            } else {
+                log.warn("Ignoring invalid LHB_MOCK override: {}", trimmed);
+            }
+        }
+    }
+
+    private static String resolveOverride(Function<String, String> envLookup,
+                                          Function<String, String> propLookup,
+                                          String envName,
+                                          String... propNames) {
+        if (propLookup != null) {
+            for (String propName : propNames) {
+                String val = propLookup.apply(propName);
+                if (val != null) {
+                    return val;
+                }
+            }
+        }
+        return envLookup != null ? envLookup.apply(envName) : null;
+    }
+
+    private static void preserveMaskedSecrets(Config previous, Config incoming) {
+        if (previous == null || incoming == null) {
+            return;
+        }
+        if (incoming.getServer() != null && incoming.getServer().getAuthentication() != null
+                && MASKED_SECRET.equals(incoming.getServer().getAuthentication().getToken())
+                && previous.getServer() != null && previous.getServer().getAuthentication() != null) {
+            incoming.getServer().getAuthentication().setToken(previous.getServer().getAuthentication().getToken());
+        }
+        if (incoming.getWebhook() != null
+                && MASKED_SECRET.equals(incoming.getWebhook().getSecret())
+                && previous.getWebhook() != null) {
+            incoming.getWebhook().setSecret(previous.getWebhook().getSecret());
+        }
+        if (incoming.getSecurity() != null && incoming.getSecurity().getEndpoints() != null
+                && previous.getSecurity() != null && previous.getSecurity().getEndpoints() != null) {
+            Map<String, Config.EndpointRule> prevEndpoints = previous.getSecurity().getEndpoints();
+            for (Map.Entry<String, Config.EndpointRule> entry : incoming.getSecurity().getEndpoints().entrySet()) {
+                Config.EndpointRule rule = entry.getValue();
+                if (rule != null && MASKED_SECRET.equals(rule.getPassword())) {
+                    Config.EndpointRule prevRule = prevEndpoints.get(entry.getKey());
+                    rule.setPassword(prevRule != null ? prevRule.getPassword() : null);
+                }
+            }
+        }
     }
 
     public synchronized void loadFromJson(String json) throws JsonProcessingException {
-        log.info("Loading config from JSON: {}", json);
-        config.set(objectMapper.readValue(json, Config.class));
+        log.info("Loading config from JSON: {}", redactSecrets(json));
+        Config previous = config.get();
+        Config incoming = objectMapper.readValue(json, Config.class);
+        preserveMaskedSecrets(previous, incoming);
+        config.set(incoming);
     }
 
     public synchronized void loadFromFile(String filename) throws IOException {
@@ -121,7 +267,13 @@ public class ConfigService {
     }
 
     public synchronized void setServerConfig(Config.Server updated) {
-        config.get().setServer(updated);
+        Config current = config.get();
+        if (updated != null && updated.getAuthentication() != null
+                && MASKED_SECRET.equals(updated.getAuthentication().getToken())
+                && current.getServer() != null && current.getServer().getAuthentication() != null) {
+            updated.getAuthentication().setToken(current.getServer().getAuthentication().getToken());
+        }
+        current.setServer(updated);
         save();
     }
 

@@ -109,6 +109,7 @@ public class Config {
         private boolean enabled = true;
         private boolean autoAddUnknownType = false;
         private boolean fallbackToDefault = false;
+        private boolean mockMode = false;
         private ArrayList<PrinterMapping> mappings = new ArrayList<>();
     }
 

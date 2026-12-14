@@ -520,6 +520,9 @@
                 <span class="lhb-status-dot" :class="count > 0 ? 'on' : 'off'"></span>
                 {{ chan }}: {{ count }}
             </div>
+            <div class="lhb-health-chip" v-if="health.mockMode" style="border-color:var(--lhb-warning);color:var(--lhb-warning)">
+                <span aria-hidden="true">&#129514;</span> Mock Mode
+            </div>
             <div class="lhb-health-chip" v-if="health.uptime">
                 <span aria-hidden="true">&#9201;</span> {{ health.uptime }}
             </div>
@@ -803,6 +806,13 @@
                         <label class="lhb-row-label lhb-form-label" for="prn-fallback">Fallback to default</label>
                         <label class="lhb-toggle">
                             <input id="prn-fallback" type="checkbox" v-model="config.printer.fallbackToDefault" aria-label="Fallback to default printer"/>
+                            <span class="lhb-toggle-slider"></span>
+                        </label>
+                    </div>
+                    <div class="lhb-row">
+                        <label class="lhb-row-label lhb-form-label" for="prn-mock">Mock / dry-run mode</label>
+                        <label class="lhb-toggle">
+                            <input id="prn-mock" type="checkbox" v-model="config.printer.mockMode" aria-label="Enable printer mock mode"/>
                             <span class="lhb-toggle-slider"></span>
                         </label>
                     </div>
@@ -1221,7 +1231,7 @@ createApp({
     // Test print modal
     testPrintModal: { show: false, format: 'txt', printer: null, printerName: '', txtContent: '', sending: false, printerOffline: false },
 
-    lockedEndpoints: ['/config.json', '/system/health'],
+    lockedEndpoints: ['/config.json', '/system/health', '/health'],
     endpointGroups: [
         { label: '⚙️ Configuration', items: [
             { method: 'GET', path: '/config.json' },
