@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+- Automated Authenticode-signed release mirroring to private/enterprise downstream repositories (`release.yml` + `sync-downstream.yml`).
+
 ### Added
 - **Chromium Private Network Access (PNA) & strict CORS (`Server`)**: Emits `Access-Control-Allow-Private-Network: true`, `Vary: Origin`, and `Access-Control-Allow-Headers` (including `X-Bridge-Token` and `X-Confirm`) for allowed origins, enabling HTTPS ERP web apps to talk to `http://127.0.0.1:57212` cleanly.
 - **`X-Bridge-Token` local authentication**: Accepted across all HTTP endpoints (global token and per-endpoint passwords) and WebSocket upgrade handshakes (`wsBeforeUpgrade`) using constant-time `MessageDigest.isEqual`, alongside existing `Authorization: Bearer`, Basic Auth, and `?token=`.

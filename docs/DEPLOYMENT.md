@@ -213,3 +213,12 @@ deploy/
 - Upstream (`AugustinLR17/local-hardware-bridge`) **never creates or modifies files inside `deploy/enterprise/`**.
 - Keeping company-specific printer profiles, internal ERP URLs, certificates, and Intune policies strictly inside `deploy/enterprise/` guarantees that automated upstream merges (`upstream/master -> downstream/develop`) stay **100% conflict-free**.
 - See [`CONTRIBUTING.md`](../CONTRIBUTING.md#automatic-upstream--enterprise-fork-sync) for the complete downstream synchronization workflow and mandatory merge strategy rules.
+
+### Private Enterprise Mirrors & Auto-Update Strategy
+
+When distributing LHB from a **private** enterprise mirror repository:
+
+- **Authenticode signatures stay intact:** Signed Windows installers (`.exe` / `.intunewin`) mirrored from upstream retain their valid Authenticode signatures and `SHA256SUMS` without placing signing credentials in the enterprise repository.
+- **Auto-update (`update.enabled`)**: Built-in GitHub Releases auto-update performs unauthenticated requests to the GitHub API and therefore cannot pull directly from a **private** GitHub repository:
+  - **Intune / GPO managed fleets (recommended):** Set `"update": { "enabled": false }` in `config.json` and roll out new signed `.intunewin` / `.exe` packages centrally from the private repository's GitHub Releases.
+  - **Self-updating standalone workstations:** Keep `"update": { "enabled": true, "repository": "AugustinLR17/local-hardware-bridge" }` so workstations fetch updates directly from public upstream releases.
