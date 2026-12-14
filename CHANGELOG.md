@@ -1,5 +1,39 @@
 # Changelogs
 
+All notable changes to **Local Hardware Bridge** are documented in this file.
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+- **Chromium Private Network Access (PNA) & strict CORS (`Server`)**: Emits `Access-Control-Allow-Private-Network: true`, `Vary: Origin`, and `Access-Control-Allow-Headers` (including `X-Bridge-Token` and `X-Confirm`) for allowed origins, enabling HTTPS ERP web apps to talk to `http://127.0.0.1:57212` cleanly.
+- **`X-Bridge-Token` local authentication**: Accepted across all HTTP endpoints (global token and per-endpoint passwords) and WebSocket upgrade handshakes (`wsBeforeUpgrade`) using constant-time `MessageDigest.isEqual`, alongside existing `Authorization: Bearer`, Basic Auth, and `?token=`.
+- **Unauthenticated `/health` endpoint & health metadata**: Added `GET /health` mirroring `GET /system/health`, plus additive `"protocolVersion": "2.0"` and `"mockMode"` fields.
+- **Environment variable & JVM property overrides (`ConfigService`, `Launcher`)**: Non-intrusive runtime overrides via `LHB_BIND`, `LHB_PORT`, `LHB_TOKEN`, `LHB_ALLOWED_ORIGINS`, and `LHB_MOCK` (and `-Dlhb.*` equivalents), plus CLI flags `--mock` and `--dry-run`.
+- **Simulation / Mock / Dry-Run mode**: Added `printer.mockMode` config flag, per-job `PrintDocument.dry_run`, and nullable `@JsonInclude(NON_NULL)` `PrintResult.dryRun`. Provides virtual printers (`Mock-A4-Laser`, `Mock-Thermal-80mm`, `Mock-ZPL-Label`), standard virtual trays (`MAIN`, `MANUAL`, `TOP`), strict payload validation, a thread-safe 100-entry ring buffer, and `GET`/`DELETE /printer/mock/jobs` (returning `404` when global mock mode is disabled).
+- **Automated upstream-to-enterprise-fork sync workflow (`.github/workflows/sync-downstream.yml`)**: Merges upstream `master`/`main` cleanly into a downstream fork's `develop` branch (no force-push), opens/reuses a promotion PR `develop -> <default_branch>` with merge-commit guardrails, and falls back to a conflict branch `sync/upstream-<sha>` on merge conflicts. No-op when `vars.DOWNSTREAM_REPO` is unset.
+
+### Security
+- **Fixed strict CORS preflight & cross-origin enforcement**: When `allowAllOrigins` is `false`, `OPTIONS` preflights and regular cross-origin requests no longer fall back to `*`; unauthorized origins now return `403 Forbidden` without `Access-Control-Allow-Origin`. WebSocket upgrades enforce the same origin allowlist.
+- **Fixed Javalin `before()` handler short-circuiting on 401/403**: Auth and disabled-endpoint rejections now invoke `ctx.skipRemainingHandlers()` so downstream route handlers can never execute after a `401`/`403` rejection.
+- **Eliminated plaintext secret logging**: `ConfigService.loadFromJson()` now redacts `token`, `secret`, and `password` values before logging.
+- **Full secret masking & `"***"` preservation**: `GET /config.json` now masks per-endpoint `password` fields alongside `token` and webhook `secret`. Sending `"***"` via `PUT`/`POST /config.json` or `PUT /system/server.json` preserves existing secrets instead of overwriting them.
+- **Print quantity bounds**: `PrintDocument.qty` is now validated to `1..1000` to prevent zero-copy errors or spooler DoS.
+- **OS desktop notification command safety (`GUI.notify`)**: Strips CR/LF and control characters prior to macOS `osascript` execution and passes `--` before title/message arguments on Linux `notify-send`.
+
+### Fixed
+- **Safe JSON error responses**: Replaced manual string concatenation in `Server` 404/error responses with structured `Map.of("error", ...)` JSON serialization.
+- **Go TUI restart confirmation & auth (`tui/main.go`)**: `POST /system/restart.json` now sends `?confirm=true` and `X-Confirm: true`, and authenticated requests send both `Authorization: Bearer` and `X-Bridge-Token`. Added Go unit tests (`tui/main_test.go`).
+
+### Documentation
+- Added comprehensive enterprise documentation: `SECURITY.md`, `docs/API.md`, `docs/DEPLOYMENT.md`, and `CONTRIBUTING.md` (including the `deploy/enterprise/` fork isolation convention and mandatory merge-commit promotion strategy).
+- Updated `README.md` with architecture Mermaid diagram, env-var configuration, and `curl` examples.
+- Updated `LICENSE` copyright attribution to `Copyright (c) 2026 Augustin Roux (AugustinLR17)` (preserving upstream `Copyright (c) 2017 imTigger`).
+- Sanitized hardware example names in `docs/Intune-Deployment.md`.
+
+### CI
+- Extended `ci.yml` and `e2e.yml` branch triggers to `[master, main, develop]` and added `go test -v ./...` to `ci.yml`.
+
 ## 2.4.0
 
 First stable release of the 2.4.0 line (consolidates alpha.1 → alpha.5).
