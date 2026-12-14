@@ -8,11 +8,16 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.net.ServerSocket;
+import java.net.Socket;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Base64;
 import java.util.List;
@@ -99,6 +104,183 @@ public class ServerCorsPnaAndBridgeTokenTest {
 
         assertFalse(Server.isOriginAllowed("https://erp.example.com", cors));
         assertFalse(Server.isOriginAllowed(null, cors));
+    }
+
+    @Test
+    public void isSameOrigin_rejectsDnsRebindingAndValidatesLoopbackAddressPortAndScheme() {
+        Config.Server srv = new Config.Server();
+        srv.setAddress("127.0.0.1");
+        srv.setPort(57212);
+        srv.getTls().setEnabled(false);
+
+        // Valid loopback origins
+        assertTrue(Server.isSameOrigin("http://127.0.0.1:57212", srv));
+        assertTrue(Server.isSameOrigin("http://localhost:57212", srv));
+        assertTrue(Server.isSameOrigin("http://[::1]:57212", srv));
+
+        // DNS-rebinding host must be rejected
+        assertFalse(Server.isSameOrigin("http://evil.com:57212", srv));
+        // Wrong port or scheme must be rejected
+        assertFalse(Server.isSameOrigin("http://127.0.0.1:57213", srv));
+        assertFalse(Server.isSameOrigin("https://127.0.0.1:57212", srv));
+        assertFalse(Server.isSameOrigin("http://127.0.0.1", srv));
+
+        // TLS scheme check
+        srv.getTls().setEnabled(true);
+        assertTrue(Server.isSameOrigin("https://127.0.0.1:57212", srv));
+        assertFalse(Server.isSameOrigin("http://127.0.0.1:57212", srv));
+
+        // Configured non-wildcard address allowed, wildcard 0.0.0.0 rejected
+        srv.getTls().setEnabled(false);
+        srv.setAddress("pos-kiosk.corp.local");
+        assertTrue(Server.isSameOrigin("http://pos-kiosk.corp.local:57212", srv));
+        assertFalse(Server.isSameOrigin("http://evil.com:57212", srv));
+
+        srv.setAddress("0.0.0.0");
+        assertFalse(Server.isSameOrigin("http://0.0.0.0:57212", srv));
+        assertTrue(Server.isSameOrigin("http://127.0.0.1:57212", srv));
+    }
+
+    private static String sendRawHttpRequest(int port, String rawRequest) throws Exception {
+        try (Socket socket = new Socket("127.0.0.1", port)) {
+            socket.setSoTimeout(5000);
+            OutputStream out = socket.getOutputStream();
+            out.write(rawRequest.getBytes(StandardCharsets.UTF_8));
+            out.flush();
+
+            BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+            StringBuilder response = new StringBuilder();
+            String line;
+            int contentLength = -1;
+            boolean is101 = false;
+            while ((line = reader.readLine()) != null) {
+                response.append(line).append("\r\n");
+                if (line.startsWith("HTTP/1.1 101")) {
+                    is101 = true;
+                }
+                if (line.toLowerCase().startsWith("content-length:")) {
+                    contentLength = Integer.parseInt(line.substring("content-length:".length()).trim());
+                }
+                if (line.isEmpty()) {
+                    break;
+                }
+            }
+            if (!is101 && contentLength > 0) {
+                char[] body = new char[contentLength];
+                int read = 0;
+                while (read < contentLength) {
+                    int n = reader.read(body, read, contentLength - read);
+                    if (n < 0) break;
+                    read += n;
+                }
+                response.append(body, 0, read);
+            }
+            return response.toString();
+        }
+    }
+
+    @Test
+    public void liveServer_rejectsDnsRebindingAndEnforcesWsEndpointSecurityAndJson403() throws Exception {
+        int port = findFreePort();
+        Config cfg = new Config();
+        cfg.getServer().setBind("127.0.0.1");
+        cfg.getServer().setAddress("127.0.0.1");
+        cfg.getServer().setPort(port);
+        cfg.getServer().getAuthentication().setEnabled(true);
+        cfg.getServer().getAuthentication().setToken("global-tok");
+        cfg.getServer().getCors().setAllowAllOrigins(false);
+        cfg.getServer().getCors().setAllowedOrigins(List.of("https://erp.example.com"));
+        cfg.getPrinter().setEnabled(true);
+        cfg.getPrinter().setMockMode(true);
+        cfg.getSerial().setEnabled(false);
+        cfg.getUpdate().setEnabled(false);
+
+        configService.loadFromJson(cfg.toJson());
+        server = new Server();
+        server.start();
+
+        // 1. DNS-rebinding attack: spoofed Host: evil.com:<port> + Origin: http://evil.com:<port>
+        String dnsRebindReq = "GET /system/version.json HTTP/1.1\r\n"
+                + "Host: evil.com:" + port + "\r\n"
+                + "Origin: http://evil.com:" + port + "\r\n"
+                + "X-Bridge-Token: global-tok\r\n"
+                + "Connection: close\r\n\r\n";
+        String dnsRebindResp = sendRawHttpRequest(port, dnsRebindReq);
+        assertTrue("DNS rebinding HTTP request must be rejected with 403, got: " + dnsRebindResp,
+                dnsRebindResp.startsWith("HTTP/1.1 403"));
+        assertTrue("DNS rebinding 403 must return JSON error",
+                dnsRebindResp.contains("{\"error\":\"Origin not allowed\"}"));
+
+        // 2. Same-origin OPTIONS preflight on 127.0.0.1:<port> must succeed consistently with HTTP/WS
+        String sameOriginOptions = "OPTIONS /printer HTTP/1.1\r\n"
+                + "Host: 127.0.0.1:" + port + "\r\n"
+                + "Origin: http://127.0.0.1:" + port + "\r\n"
+                + "Connection: close\r\n\r\n";
+        String sameOriginOptionsResp = sendRawHttpRequest(port, sameOriginOptions);
+        assertTrue("Same-origin OPTIONS preflight must return 200, got: " + sameOriginOptionsResp,
+                sameOriginOptionsResp.startsWith("HTTP/1.1 200"));
+
+        // 3. WS upgrade with disallowed Origin -> 403 JSON {"error":"Origin not allowed"}
+        String wsEvilOrigin = "GET /printer?token=global-tok HTTP/1.1\r\n"
+                + "Host: 127.0.0.1:" + port + "\r\n"
+                + "Upgrade: websocket\r\n"
+                + "Connection: Upgrade\r\n"
+                + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                + "Sec-WebSocket-Version: 13\r\n"
+                + "Origin: https://evil.example.com\r\n\r\n";
+        String wsEvilResp = sendRawHttpRequest(port, wsEvilOrigin);
+        assertTrue("WS disallowed origin must return 403, got: " + wsEvilResp,
+                wsEvilResp.startsWith("HTTP/1.1 403"));
+        assertTrue("WS 403 must be application/json, got: " + wsEvilResp,
+                wsEvilResp.toLowerCase().contains("content-type: application/json"));
+        assertTrue("WS 403 must return JSON body, got: " + wsEvilResp,
+                wsEvilResp.contains("{\"error\":\"Origin not allowed\"}"));
+
+        // 4. Disable /printer endpoint in security.endpoints -> WS upgrade rejected with 403 even with valid token
+        Config.EndpointRule disabledRule = new Config.EndpointRule();
+        disabledRule.setEnabled(false);
+        configService.getConfig().getSecurity().getEndpoints().put("/printer", disabledRule);
+
+        String wsDisabledReq = "GET /printer?token=global-tok HTTP/1.1\r\n"
+                + "Host: 127.0.0.1:" + port + "\r\n"
+                + "Upgrade: websocket\r\n"
+                + "Connection: Upgrade\r\n"
+                + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                + "Sec-WebSocket-Version: 13\r\n"
+                + "Origin: https://erp.example.com\r\n\r\n";
+        String wsDisabledResp = sendRawHttpRequest(port, wsDisabledReq);
+        assertTrue("WS upgrade to disabled /printer must return 403, got: " + wsDisabledResp,
+                wsDisabledResp.startsWith("HTTP/1.1 403"));
+
+        // 5. Per-endpoint password enforced on WS upgrade (global auth off)
+        configService.getConfig().getServer().getAuthentication().setEnabled(false);
+        Config.EndpointRule pwdRule = new Config.EndpointRule();
+        pwdRule.setEnabled(true);
+        pwdRule.setPassword("ws-pin-999");
+        configService.getConfig().getSecurity().getEndpoints().put("/printer", pwdRule);
+
+        String wsNoCredReq = "GET /printer HTTP/1.1\r\n"
+                + "Host: 127.0.0.1:" + port + "\r\n"
+                + "Upgrade: websocket\r\n"
+                + "Connection: Upgrade\r\n"
+                + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                + "Sec-WebSocket-Version: 13\r\n"
+                + "Origin: https://erp.example.com\r\n\r\n";
+        String wsNoCredResp = sendRawHttpRequest(port, wsNoCredReq);
+        assertTrue("WS upgrade without per-endpoint password must return 401, got: " + wsNoCredResp,
+                wsNoCredResp.startsWith("HTTP/1.1 401"));
+
+        String wsGoodPwdReq = "GET /printer?token=ws-pin-999 HTTP/1.1\r\n"
+                + "Host: 127.0.0.1:" + port + "\r\n"
+                + "Upgrade: websocket\r\n"
+                + "Connection: Upgrade\r\n"
+                + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                + "Sec-WebSocket-Version: 13\r\n"
+                + "Origin: https://erp.example.com\r\n\r\n";
+        String wsGoodPwdResp = sendRawHttpRequest(port, wsGoodPwdReq);
+        assertTrue("WS upgrade with valid per-endpoint password must return 101, got: " + wsGoodPwdResp,
+                wsGoodPwdResp.startsWith("HTTP/1.1 101"));
     }
 
     // --- Live HTTP server tests on ephemeral port ---

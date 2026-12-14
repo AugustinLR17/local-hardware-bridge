@@ -176,4 +176,49 @@ public class PrinterWebSocketServiceMockAndValidationTest {
         String simJson = mapper.writeValueAsString(sim);
         assertTrue(simJson.contains("\"dryRun\":true"));
     }
+
+    @Test
+    public void maxPayloadBytes_rejectsOversizedBase64CleanlyAndAllowsBoundaryAndWhitespace() throws Exception {
+        configService.getConfig().getPrintJobs().setMaxPayloadBytes(64);
+
+        // 1. Exact boundary (64 bytes) succeeds
+        byte[] okBytes = new byte[64];
+        java.util.Arrays.fill(okBytes, (byte) 'A');
+        String okB64 = Base64.getEncoder().encodeToString(okBytes);
+        PrintDocument boundaryDoc = mapper.readValue(
+                "{\"type\":\"Mock-Thermal-80mm\",\"raw_content\":\"" + okB64 + "\",\"id\":\"ok-64\"}",
+                PrintDocument.class);
+        PrintResult boundaryRes = service.printDocument(boundaryDoc);
+        assertTrue("Exact 64-byte payload must succeed", boundaryRes.getSuccess());
+
+        // 2. Whitespace-wrapped Base64 within limit succeeds
+        String wrappedB64 = okB64.substring(0, 32) + "\\n" + okB64.substring(32);
+        PrintDocument wrappedDoc = mapper.readValue(
+                "{\"type\":\"Mock-Thermal-80mm\",\"raw_content\":\"" + wrappedB64 + "\",\"id\":\"ok-wrap\"}",
+                PrintDocument.class);
+        PrintResult wrappedRes = service.printDocument(wrappedDoc);
+        assertTrue("Whitespace-wrapped valid payload within limit must succeed", wrappedRes.getSuccess());
+
+        // 3. 1 byte over limit (65 bytes) rejected cleanly with failure PrintResult
+        byte[] overByOne = new byte[65];
+        java.util.Arrays.fill(overByOne, (byte) 'B');
+        String overByOneB64 = Base64.getEncoder().encodeToString(overByOne);
+        PrintDocument overDoc = mapper.readValue(
+                "{\"type\":\"Mock-Thermal-80mm\",\"raw_content\":\"" + overByOneB64 + "\",\"id\":\"over-65\"}",
+                PrintDocument.class);
+        PrintResult overRes = service.printDocument(overDoc);
+        assertFalse("65-byte payload must be rejected when maxPayloadBytes=64", overRes.getSuccess());
+        assertTrue("Error message must mention maxPayloadBytes: " + overRes.getMessage(),
+                overRes.getMessage().contains("Payload exceeds maxPayloadBytes limit"));
+
+        // 4. Massively oversized Base64 rejected before decode
+        String hugeB64 = "A".repeat(4096);
+        PrintDocument hugeDoc = mapper.readValue(
+                "{\"type\":\"Mock-A4-Laser\",\"file_content\":\"" + hugeB64 + "\",\"url\":\"huge.pdf\",\"id\":\"huge-1\"}",
+                PrintDocument.class);
+        PrintResult hugeRes = service.printDocument(hugeDoc);
+        assertFalse("Oversized file_content must be rejected", hugeRes.getSuccess());
+        assertTrue("Error message must mention maxPayloadBytes: " + hugeRes.getMessage(),
+                hugeRes.getMessage().contains("Payload exceeds maxPayloadBytes limit"));
+    }
 }

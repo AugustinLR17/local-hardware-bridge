@@ -80,4 +80,40 @@ public class DocumentServiceVerifyPublicHostTest {
             throw e.getCause();
         }
     }
+
+    @Test(expected = Exception.class)
+    public void ipv6UlaFd00AddressIsRejected() throws Throwable {
+        try {
+            verifyPublicHost("fd00::1");
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            throw e.getCause();
+        }
+    }
+
+    @Test(expected = Exception.class)
+    public void ipv6UlaFc00AddressIsRejected() throws Throwable {
+        try {
+            verifyPublicHost("fc00::1");
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            throw e.getCause();
+        }
+    }
+
+    @Test(expected = Exception.class)
+    public void cgnatAddressIsRejected() throws Throwable {
+        try {
+            verifyPublicHost("100.64.0.1");
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            throw e.getCause();
+        }
+    }
+
+    @Test(expected = Exception.class)
+    public void cgnatUpperBoundAddressIsRejected() throws Throwable {
+        try {
+            verifyPublicHost("100.127.255.254");
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            throw e.getCause();
+        }
+    }
 }

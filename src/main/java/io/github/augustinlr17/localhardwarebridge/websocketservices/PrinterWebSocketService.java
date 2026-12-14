@@ -32,8 +32,7 @@ import java.awt.*;
 import java.awt.image.BufferedImage;
 import java.awt.print.*;
 import java.io.File;
-import java.net.MalformedURLException;
-import java.net.URL;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -75,7 +74,9 @@ public class PrinterWebSocketService implements WebSocketServiceInterface {
     private static final Pattern IMAGE_EXT_PATTERN = Pattern.compile("^.*\\.(jpg|jpeg|png|gif)$");
     private static final Pattern PDF_EXT_PATTERN = Pattern.compile("^.*\\.(pdf)$");
     private static final Pattern HAS_EXT_PATTERN = Pattern.compile("^.*\\.[a-z0-9]{1,10}$");
+    private static final Pattern WHITESPACE = Pattern.compile("\\s+");
 
+    private static final long DEFAULT_MAX_PAYLOAD_BYTES = 10L * 1024 * 1024;
     private static final int MIN_QTY = 1;
     private static final int MAX_QTY = 1000;
     public static final int MAX_MOCK_JOBS = 100;
@@ -379,30 +380,76 @@ public class PrinterWebSocketService implements WebSocketServiceInterface {
         throw new PrinterException("No printer mapping found for type: " + type);
     }
 
+    private static long resolveMaxPayloadBytes() {
+        Config cfg = configService.getConfig();
+        if (cfg != null && cfg.getPrintJobs() != null && cfg.getPrintJobs().getMaxPayloadBytes() > 0) {
+            return cfg.getPrintJobs().getMaxPayloadBytes();
+        }
+        return DEFAULT_MAX_PAYLOAD_BYTES;
+    }
+
+    private static boolean containsWhitespace(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            if (Character.isWhitespace(s.charAt(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static byte[] decodeStrictBase64(String b64, String fieldName) {
-        String compact = b64.replaceAll("\\s+", "");
+        if (b64 == null || b64.isEmpty()) {
+            throw new IllegalArgumentException("Empty Base64 payload in " + fieldName);
+        }
+        long maxBytes = resolveMaxPayloadBytes();
+        long maxEncodedLen = ((maxBytes + 2L) / 3L) * 4L;
+        long whitespaceSlack = Math.max(1024L, maxEncodedLen / 8L);
+        if (b64.length() > maxEncodedLen + whitespaceSlack) {
+            throw new IllegalArgumentException(
+                    "Payload exceeds maxPayloadBytes limit (" + maxBytes + " bytes) in " + fieldName);
+        }
+        String compact = containsWhitespace(b64) ? WHITESPACE.matcher(b64).replaceAll("") : b64;
         if (compact.isEmpty()) {
             throw new IllegalArgumentException("Empty Base64 payload in " + fieldName);
+        }
+        if (compact.length() > maxEncodedLen) {
+            throw new IllegalArgumentException(
+                    "Payload exceeds maxPayloadBytes limit (" + maxBytes + " bytes) in " + fieldName);
         }
         try {
             byte[] decoded = java.util.Base64.getDecoder().decode(compact);
             if (decoded.length == 0) {
                 throw new IllegalArgumentException("Empty decoded payload in " + fieldName);
             }
+            if (decoded.length > maxBytes) {
+                throw new IllegalArgumentException(
+                        "Payload exceeds maxPayloadBytes limit (" + maxBytes + " bytes) in " + fieldName);
+            }
             return decoded;
         } catch (IllegalArgumentException e) {
+            if (e.getMessage() != null && (e.getMessage().startsWith("Empty ")
+                    || e.getMessage().startsWith("Payload exceeds maxPayloadBytes"))) {
+                throw e;
+            }
             throw new IllegalArgumentException("Invalid Base64 in " + fieldName + ": " + e.getMessage(), e);
         }
     }
 
     private static void validateDryRunUrl(String urlStr) {
         try {
-            URL url = new URL(urlStr);
-            String protocol = url.getProtocol() == null ? "" : url.getProtocol().toLowerCase(Locale.ROOT);
-            if (!"http".equals(protocol) && !"https".equals(protocol)) {
-                throw new IllegalArgumentException("Unsupported URL scheme: " + url.getProtocol());
+            URI uri = URI.create(urlStr);
+            String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+            if (!"http".equals(scheme) && !"https".equals(scheme)) {
+                throw new IllegalArgumentException("Unsupported URL scheme: " + uri.getScheme());
             }
-        } catch (MalformedURLException e) {
+            if (uri.getHost() == null || uri.getHost().isBlank()) {
+                throw new IllegalArgumentException("Invalid URL: missing host in " + urlStr);
+            }
+        } catch (IllegalArgumentException e) {
+            if (e.getMessage() != null && (e.getMessage().startsWith("Unsupported URL scheme:")
+                    || e.getMessage().startsWith("Invalid URL:"))) {
+                throw e;
+            }
             throw new IllegalArgumentException("Invalid URL: " + urlStr, e);
         }
     }
@@ -424,8 +471,9 @@ public class PrinterWebSocketService implements WebSocketServiceInterface {
             return "";
         }
         try {
-            return FilenameUtils.getName(new URL(url).getPath());
-        } catch (MalformedURLException e) {
+            String path = URI.create(url).getPath();
+            return FilenameUtils.getName(path != null ? path : url);
+        } catch (IllegalArgumentException e) {
             return FilenameUtils.getName(url);
         }
     }
@@ -711,7 +759,7 @@ public class PrinterWebSocketService implements WebSocketServiceInterface {
         log.debug("printRawAsImage::{}", printDocument.getType());
         long timeStart = System.currentTimeMillis();
 
-        byte[] rawBytes = Base64.decodeBase64(printDocument.getRawContent());
+        byte[] rawBytes = decodeStrictBase64(printDocument.getRawContent(), "raw_content");
         String text = decodeRawAsText(rawBytes);
         // Use wider canvas + larger font for non-thermal printers (inkjet/laser)
         // so text is not stretched when scaled to A4.
@@ -981,7 +1029,7 @@ public class PrinterWebSocketService implements WebSocketServiceInterface {
         log.debug("printRaw::{}", printDocument);
         long timeStart = System.currentTimeMillis();
 
-        byte[] bytes = Base64.decodeBase64(printDocument.getRawContent());
+        byte[] bytes = decodeStrictBase64(printDocument.getRawContent(), "raw_content");
 
         DocPrintJob docPrintJob = printerSearchResult.getDocPrintJob();
         Doc doc = new SimpleDoc(bytes, DocFlavor.BYTE_ARRAY.AUTOSENSE, null);

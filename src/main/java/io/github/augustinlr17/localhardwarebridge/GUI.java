@@ -27,6 +27,7 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.concurrent.TimeUnit;
 
 @Log4j2
 public class GUI implements WebSocketServiceInterface {
@@ -605,12 +606,22 @@ public class GUI implements WebSocketServiceInterface {
             if (os.contains("linux")) {
                 // Use notify-send (libnotify) on Linux with '--' option terminator
                 ProcessBuilder pb = new ProcessBuilder(buildLinuxNotifyCommand(title, message, messageType));
-                pb.redirectErrorStream(true).start().waitFor();
+                pb.redirectErrorStream(true);
+                pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
+                Process p = pb.start();
+                if (!p.waitFor(5, TimeUnit.SECONDS)) {
+                    p.destroyForcibly();
+                }
             } else if (os.contains("mac")) {
                 // Use osascript for native macOS notifications (control chars stripped)
                 String script = buildMacOsNotificationScript(title, message, messageType);
                 ProcessBuilder pb = new ProcessBuilder("osascript", "-e", script);
-                pb.redirectErrorStream(true).start().waitFor();
+                pb.redirectErrorStream(true);
+                pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
+                Process p = pb.start();
+                if (!p.waitFor(5, TimeUnit.SECONDS)) {
+                    p.destroyForcibly();
+                }
             } else if (trayIcon != null) {
                 trayIcon.displayMessage(sanitizeNotificationText(title), sanitizeNotificationText(message), messageType);
             } else {

@@ -105,8 +105,11 @@ public class ServerCorsAndEndpointAuthTest {
         // check fails, the endpoint password is checked before returning 401.
         assertTrue("Within global auth block, endpoint password must be checked as alternative",
                 afterGlobalCheck.contains("rule.getPassword()"));
-        assertTrue("Endpoint password check must use constantTimeEquals",
-                afterGlobalCheck.contains("constantTimeEquals(bearer, rule.getPassword())"));
+        assertTrue("Endpoint password check must use constantTimeEquals (directly or via matchesHttpCredential)",
+                afterGlobalCheck.contains("constantTimeEquals(bearer, rule.getPassword())")
+                        || (afterGlobalCheck.contains("matchesHttpCredential(ctx, rule.getPassword())")
+                        && src.contains("private static boolean matchesHttpCredential")
+                        && src.contains("constantTimeEquals(bearer, expected)")));
     }
 
     @Test

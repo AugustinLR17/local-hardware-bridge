@@ -14,6 +14,8 @@ import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.URL;
@@ -23,11 +25,49 @@ import java.nio.file.Files;
 import java.security.cert.X509Certificate;
 import java.util.Base64;
 import java.util.Locale;
+import java.util.regex.Pattern;
 
 @Log4j2
 public class DocumentService {
     @Getter
     private static final DocumentService instance = new DocumentService();
+
+    private static final long DEFAULT_MAX_PAYLOAD_BYTES = 10L * 1024 * 1024;
+    private static final Pattern WHITESPACE = Pattern.compile("\\s+");
+
+    private static long resolveMaxPayloadBytes() {
+        Config cfg = ConfigService.getInstance().getConfig();
+        if (cfg != null && cfg.getPrintJobs() != null && cfg.getPrintJobs().getMaxPayloadBytes() > 0) {
+            return cfg.getPrintJobs().getMaxPayloadBytes();
+        }
+        return DEFAULT_MAX_PAYLOAD_BYTES;
+    }
+
+    private static boolean containsWhitespace(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            if (Character.isWhitespace(s.charAt(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static byte[] decodeBoundedBase64(String b64, long maxBytes) throws IOException {
+        long maxEncodedLen = ((maxBytes + 2L) / 3L) * 4L;
+        long whitespaceSlack = Math.max(1024L, maxEncodedLen / 8L);
+        if (b64.length() > maxEncodedLen + whitespaceSlack) {
+            throw new IOException("Payload exceeds maxPayloadBytes limit (" + maxBytes + " bytes)");
+        }
+        String compact = containsWhitespace(b64) ? WHITESPACE.matcher(b64).replaceAll("") : b64;
+        if (compact.length() > maxEncodedLen) {
+            throw new IOException("Payload exceeds maxPayloadBytes limit (" + maxBytes + " bytes)");
+        }
+        byte[] bytes = Base64.getDecoder().decode(compact);
+        if (bytes.length > maxBytes) {
+            throw new IOException("Payload exceeds maxPayloadBytes limit (" + maxBytes + " bytes)");
+        }
+        return bytes;
+    }
 
     public File prepareDocument(PrintDocument printDocument) throws Exception {
         Config.Downloader downloaderConfig = ConfigService.getInstance().getConfig().getDownloader();
@@ -37,14 +77,16 @@ public class DocumentService {
             throw new Exception("Both URL and File Content are null");
         }
 
-        File output = getOutputFile(printDocument);
         if (printDocument.getFileContent() != null) {
-            byte[] bytes = Base64.getDecoder().decode(printDocument.getFileContent());
+            byte[] bytes = decodeBoundedBase64(printDocument.getFileContent(), resolveMaxPayloadBytes());
+            File output = getOutputFile(printDocument);
             Files.write(output.toPath(), bytes);
-        } else {
-            URL url = new URL(printDocument.getUrl());
-            download(url, output);
+            return output;
         }
+
+        File output = getOutputFile(printDocument);
+        URL url = new URL(printDocument.getUrl());
+        download(url, output);
 
         return output;
     }
@@ -152,7 +194,8 @@ public class DocumentService {
         try {
             urlConnection.connect();
 
-            int contentLength = urlConnection.getContentLength();
+            long maxPayloadBytes = resolveMaxPayloadBytes();
+            long contentLength = urlConnection.getContentLengthLong();
             int responseCode;
             if (urlConnection instanceof HttpsURLConnection) {
                 responseCode = ((HttpsURLConnection) urlConnection).getResponseCode();
@@ -178,8 +221,33 @@ public class DocumentService {
                 throw new IOException("HTTP Status Code: " + responseCode);
             }
 
-            try (var in = urlConnection.getInputStream()) {
-                FileUtils.copyInputStreamToFile(in, outputFile);
+            if (contentLength > maxPayloadBytes) {
+                throw new IOException("Payload exceeds maxPayloadBytes limit (" + maxPayloadBytes + " bytes): Content-Length=" + contentLength);
+            }
+
+            File parentDir = outputFile.getParentFile();
+            if (parentDir != null) {
+                FileUtils.forceMkdir(parentDir);
+            }
+
+            boolean completed = false;
+            try (InputStream in = urlConnection.getInputStream();
+                 OutputStream out = Files.newOutputStream(outputFile.toPath())) {
+                byte[] buffer = new byte[8192];
+                long totalRead = 0L;
+                int n;
+                while ((n = in.read(buffer)) != -1) {
+                    totalRead += n;
+                    if (totalRead > maxPayloadBytes) {
+                        throw new IOException("Payload exceeds maxPayloadBytes limit (" + maxPayloadBytes + " bytes)");
+                    }
+                    out.write(buffer, 0, n);
+                }
+                completed = true;
+            } finally {
+                if (!completed) {
+                    FileUtils.deleteQuietly(outputFile);
+                }
             }
 
             long timeFinish = System.currentTimeMillis();
@@ -206,7 +274,20 @@ public class DocumentService {
             return "";
         }
         try {
-            byte[] decoded = Base64.getDecoder().decode(base64Content);
+            // Only decode up to the first 32 non-whitespace Base64 chars (24 magic bytes)
+            // instead of decoding the entire multi-MB payload.
+            StringBuilder prefix = new StringBuilder(32);
+            int maxScan = Math.min(base64Content.length(), 4096);
+            for (int i = 0; i < maxScan && prefix.length() < 32; i++) {
+                char c = base64Content.charAt(i);
+                if (!Character.isWhitespace(c)) {
+                    prefix.append(c);
+                }
+            }
+            if (prefix.length() < 6) {
+                return "";
+            }
+            byte[] decoded = Base64.getDecoder().decode(prefix.toString());
             int len = Math.min(decoded.length, 8);
             if (len < 4) {
                 return "";
@@ -234,8 +315,9 @@ public class DocumentService {
     }
 
     /**
-     * Reject hosts that resolve to loopback/link-local/site-local/any-local/multicast
-     * (i.e. private or reserved) addresses to mitigate SSRF against internal services.
+     * Reject hosts that resolve to loopback/link-local/site-local/any-local/multicast,
+     * IPv6 ULA ({@code fc00::/7}), or RFC 6598 CGNAT ({@code 100.64.0.0/10}) addresses
+     * to mitigate SSRF against internal services.
      */
     private void verifyPublicHost(String host) throws IOException {
         if (host == null || host.isEmpty()) {
@@ -250,13 +332,34 @@ public class DocumentService {
         }
 
         for (InetAddress address : addresses) {
-            if (address.isLoopbackAddress()
-                    || address.isLinkLocalAddress()
-                    || address.isSiteLocalAddress()
-                    || address.isAnyLocalAddress()
-                    || address.isMulticastAddress()) {
+            if (isPrivateOrReservedAddress(address)) {
                 throw new IOException("Refusing to download from private/reserved address: " + address.getHostAddress());
             }
         }
+    }
+
+    private static boolean isPrivateOrReservedAddress(InetAddress address) {
+        if (address.isLoopbackAddress()
+                || address.isLinkLocalAddress()
+                || address.isSiteLocalAddress()
+                || address.isAnyLocalAddress()
+                || address.isMulticastAddress()) {
+            return true;
+        }
+        byte[] bytes = address.getAddress();
+        if (bytes.length == 4) {
+            int b0 = bytes[0] & 0xff;
+            int b1 = bytes[1] & 0xff;
+            // RFC 6598 Carrier-Grade NAT (100.64.0.0/10)
+            if (b0 == 100 && (b1 & 0xc0) == 64) {
+                return true;
+            }
+        } else if (bytes.length == 16) {
+            // RFC 4193 IPv6 Unique Local Address (fc00::/7)
+            if ((bytes[0] & 0xfe) == 0xfc) {
+                return true;
+            }
+        }
+        return false;
     }
 }

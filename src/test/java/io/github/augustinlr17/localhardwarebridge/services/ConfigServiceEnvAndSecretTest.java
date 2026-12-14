@@ -5,9 +5,15 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.junit.Assert.*;
 
@@ -28,6 +34,7 @@ public class ConfigServiceEnvAndSecretTest {
 
     @After
     public void tearDown() throws Exception {
+        service.resetEnvironmentOverridesForTest();
         if (originalJson != null) {
             service.loadFromJson(originalJson);
         }
@@ -154,5 +161,90 @@ public class ConfigServiceEnvAndSecretTest {
 
         assertEquals(58000, service.getConfig().getServer().getPort());
         assertEquals("keep-me-token", service.getConfig().getServer().getAuthentication().getToken());
+    }
+
+    @Test
+    public void save_doesNotPersistEnvOverridesLikeLhbTokenAndSetsOwnerOnlyPermissions() throws Exception {
+        File configFile = new File("config.json");
+        boolean existedBefore = configFile.exists();
+        byte[] bytesBefore = existedBefore ? Files.readAllBytes(configFile.toPath()) : null;
+
+        try {
+            // Establish baseline disk config with auth disabled and no token
+            Config baseline = new Config();
+            baseline.getServer().setBind("127.0.0.1");
+            baseline.getServer().setPort(57212);
+            baseline.getServer().getAuthentication().setEnabled(false);
+            baseline.getServer().getAuthentication().setToken(null);
+            baseline.getServer().getCors().setAllowAllOrigins(true);
+            baseline.getPrinter().setMockMode(false);
+            service.resetEnvironmentOverridesForTest();
+            service.loadFromJson(baseline.toJson());
+            service.save();
+
+            // Apply environment overrides in memory
+            Map<String, String> env = new HashMap<>();
+            env.put("LHB_BIND", "0.0.0.0");
+            env.put("LHB_PORT", "59999");
+            env.put("LHB_TOKEN", "ephemeral-env-secret-do-not-write");
+            env.put("LHB_ALLOWED_ORIGINS", "https://erp.example.com");
+            env.put("LHB_MOCK", "true");
+            service.applyEnvironmentOverrides(env::get, k -> null);
+
+            // Re-applying overrides must NOT clobber recorded disk values
+            service.applyEnvironmentOverrides(env::get, k -> null);
+
+            // Verify overrides are active in memory
+            assertEquals("0.0.0.0", service.getConfig().getServer().getBind());
+            assertEquals(59999, service.getConfig().getServer().getPort());
+            assertTrue(service.getConfig().getServer().getAuthentication().isEnabled());
+            assertEquals("ephemeral-env-secret-do-not-write",
+                    service.getConfig().getServer().getAuthentication().getToken());
+            assertFalse(service.getConfig().getServer().getCors().isAllowAllOrigins());
+            assertTrue(service.getConfig().getPrinter().isMockMode());
+
+            // Perform a normal runtime mutation that triggers save() (e.g. POST /printer/mappings)
+            service.mutatePrinterMappings(m -> m.add(
+                    new Config.PrinterMapping("INVOICE", "Office-Laser", false, true, 0)));
+
+            String diskJson = Files.readString(configFile.toPath(), StandardCharsets.UTF_8);
+            assertFalse("LHB_TOKEN must NEVER be persisted to config.json on disk",
+                    diskJson.contains("ephemeral-env-secret-do-not-write"));
+
+            Config onDisk = new com.fasterxml.jackson.databind.ObjectMapper()
+                    .configure(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
+                    .readValue(diskJson, Config.class);
+            assertEquals("127.0.0.1", onDisk.getServer().getBind());
+            assertEquals(57212, onDisk.getServer().getPort());
+            assertFalse(onDisk.getServer().getAuthentication().isEnabled());
+            assertNull(onDisk.getServer().getAuthentication().getToken());
+            assertTrue(onDisk.getServer().getCors().isAllowAllOrigins());
+            assertFalse(onDisk.getPrinter().isMockMode());
+            assertEquals(1, onDisk.getPrinter().getMappings().size());
+            assertEquals("INVOICE", onDisk.getPrinter().getMappings().get(0).getType());
+
+            // Active in-memory config MUST still retain all env overrides
+            assertEquals("0.0.0.0", service.getConfig().getServer().getBind());
+            assertEquals(59999, service.getConfig().getServer().getPort());
+            assertTrue(service.getConfig().getServer().getAuthentication().isEnabled());
+            assertEquals("ephemeral-env-secret-do-not-write",
+                    service.getConfig().getServer().getAuthentication().getToken());
+            assertTrue(service.getConfig().getPrinter().isMockMode());
+
+            // Verify POSIX 0600 permissions when supported
+            try {
+                Set<PosixFilePermission> perms = Files.getPosixFilePermissions(configFile.toPath());
+                assertEquals(PosixFilePermissions.fromString("rw-------"), perms);
+            } catch (UnsupportedOperationException ignored) {
+                // Non-POSIX filesystem
+            }
+        } finally {
+            service.resetEnvironmentOverridesForTest();
+            if (existedBefore && bytesBefore != null) {
+                Files.write(configFile.toPath(), bytesBefore);
+            } else {
+                Files.deleteIfExists(configFile.toPath());
+            }
+        }
     }
 }
